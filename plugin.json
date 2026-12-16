@@ -1,0 +1,14 @@
+{
+  "name": "task-inbox",
+  "displayName": "Task Inbox",
+  "version": "2.1.0",
+  "description": "Unified Antigravity + Codex + WorkBuddy conversation triage inbox with native macOS floating bubble, inline Codex resume, and persistent done/follow-up tracking.",
+  "homepage": "https://github.com/zmotong/agent-task-inbox",
+  "repository": "https://github.com/zmotong/agent-task-inbox",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开今天的 Task Inbox，给我一份可点击跳转的待看清单",
+    "列出我今天在 Antigravity / Codex / WorkBuddy 问过的所有项目对话",
+    "把已经看完的对话标成已完结，把需要继续跟进的加上备注"
+  ]
+}

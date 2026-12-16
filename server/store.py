@@ -1,0 +1,1479 @@
+#!/usr/bin/env python3
+"""Core SQLite store merging Antigravity + Codex + WorkBuddy conversations, triage state, and Codex inline resume."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+APP_DATA_DIR = Path.home() / ".gemini" / "antigravity"
+SUMMARIES_DB_PATH = APP_DATA_DIR / "conversation_summaries.db"
+BRAIN_DIR = APP_DATA_DIR / "brain"
+
+CODEX_DIR = Path.home() / ".codex"
+CODEX_STATE_DB_PATH = CODEX_DIR / "state_5.sqlite"
+
+WORKBUDDY_DIRS: list[tuple[Path, str]] = [
+    (Path.home() / ".workbuddy", "WorkBuddy"),
+    (Path.home() / ".workbuddy-ai", "WorkBuddy AI"),
+]
+
+VALID_TRIAGE_STATES = {"needs_review", "follow_up", "done", "muted"}
+
+
+def find_codex_bin() -> str | None:
+    override = os.environ.get("TASK_INBOX_CODEX_BIN", "").strip()
+    if override and os.path.isfile(override):
+        return override
+    found = shutil.which("codex")
+    if found:
+        return found
+    candidates = [
+        Path.home() / ".local" / "bin" / "codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+        Path("/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex"),
+        Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
+
+_ACTIVE_JOBS_LOCK = threading.Lock()
+_ACTIVE_CONVS: set[str] = set()
+
+
+def get_data_dir(explicit_dir: str | None = None) -> Path:
+    base = explicit_dir or os.environ.get("PLUGIN_DATA") or str(APP_DATA_DIR / "plugin_data" / "task-inbox")
+    p = Path(base)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def get_db_path(data_dir: str | None = None) -> Path:
+    return get_data_dir(data_dir) / "inbox.db"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def utc_now_iso() -> str:
+    return utc_now().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_dt(val: str | int | float | None) -> datetime | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        ts = float(val)
+        if ts <= 0:
+            return None
+        if ts > 1e12:
+            ts /= 1000.0
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+    s = str(val).strip()
+    if not s or s.startswith("0001-01-01"):
+        return None
+    if s.isdigit():
+        return parse_dt(int(s))
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$", s)
+        if not m:
+            return None
+        date_part, time_part, frac, tz_part = m.groups()
+        frac = (frac or "0")[:6].ljust(6, "0")
+        tz_part = tz_part or "+00:00"
+        if tz_part == "Z":
+            tz_part = "+00:00"
+        elif len(tz_part) == 5:
+            tz_part = tz_part[:3] + ":" + tz_part[3:]
+        try:
+            return datetime.fromisoformat(f"{date_part}T{time_part}.{frac}{tz_part}").astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+
+def dt_to_iso(dt: datetime | None) -> str:
+    if not dt:
+        return ""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def local_today_start_utc() -> datetime:
+    local_now = datetime.now().astimezone()
+    local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return local_start.astimezone(timezone.utc)
+
+
+def format_local_time(dt: datetime | None) -> dict[str, str]:
+    if not dt:
+        return {"display": "", "relative": "", "date": ""}
+    local_tz = datetime.now().astimezone().tzinfo
+    local_dt = dt.astimezone(local_tz)
+    now_local = datetime.now(local_tz)
+    delta = now_local - local_dt
+    secs = int(delta.total_seconds())
+    if secs < 60:
+        rel = "刚刚"
+    elif secs < 3600:
+        rel = f"{secs // 60}分钟前"
+    elif secs < 86400:
+        rel = f"{secs // 3600}小时前"
+    else:
+        rel = f"{secs // 86400}天前"
+
+    if local_dt.date() == now_local.date():
+        disp = local_dt.strftime("%H:%M")
+    elif local_dt.date() == (now_local.date() - timedelta(days=1)):
+        disp = "昨天 " + local_dt.strftime("%H:%M")
+    else:
+        disp = local_dt.strftime("%m-%d %H:%M")
+    return {
+        "display": disp,
+        "relative": rel,
+        "date": local_dt.strftime("%Y-%m-%d"),
+    }
+
+
+def extract_project_from_uris(workspace_uris_raw: str | list[str] | None) -> tuple[str, str]:
+    """Return (project_name, primary_path)."""
+    uris: list[str] = []
+    if isinstance(workspace_uris_raw, list):
+        uris = [str(x) for x in workspace_uris_raw if x]
+    elif isinstance(workspace_uris_raw, str) and workspace_uris_raw.strip():
+        s = workspace_uris_raw.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    uris = [str(x) for x in parsed if x]
+            except json.JSONDecodeError:
+                uris = [s]
+        else:
+            uris = [s]
+
+    if not uris:
+        return ("通用对话", "")
+
+    first = uris[0]
+    if first.startswith("file://"):
+        parsed_url = urlparse(first)
+        path_str = unquote(parsed_url.path)
+    else:
+        path_str = unquote(first)
+
+    path_str = path_str.rstrip("/")
+    if not path_str or path_str == str(Path.home()):
+        return ("通用对话", path_str)
+    name = os.path.basename(path_str) or path_str
+    return (name, path_str)
+
+
+def check_git_dirty(workspace_path: str, timeout_sec: float = 0.4) -> tuple[int, list[str]]:
+    if not workspace_path or not os.path.isdir(workspace_path):
+        return (-1, [])
+    try:
+        res = subprocess.run(
+            ["git", "-C", workspace_path, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if res.returncode != 0:
+            return (-1, [])
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        return (len(lines), lines[:15])
+    except Exception:
+        return (-1, [])
+
+
+def clean_user_prompt(text: str | None) -> str:
+    if not text:
+        return ""
+    s = str(text)
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", s, flags=re.DOTALL)
+    if m:
+        s = m.group(1)
+    s = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", s, flags=re.DOTALL)
+    s = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", s, flags=re.DOTALL)
+    # Strip Codex injected file mention boilerplate when extracting title/preview
+    s = re.sub(r"^# Files (?:mentioned|pasted) by the user:\s*", "", s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+def clean_codex_title(name: str | None, title: str | None, preview: str | None, first_msg: str | None, tid: str) -> str:
+    if name and str(name).strip():
+        return str(name).strip()
+    for cand in (title, first_msg, preview):
+        cleaned = clean_user_prompt(cand)
+        if cleaned:
+            first_line = next((ln.strip().lstrip("#").strip() for ln in cleaned.splitlines() if ln.strip()), "")
+            if first_line:
+                return first_line[:80]
+    return f"Codex {tid[:8]}"
+
+
+def read_transcript_tail(conversation_id: str, transcript_path: str | None = None, max_bytes: int = 262144) -> dict[str, Any]:
+    """Read tail of Antigravity transcript.jsonl."""
+    p = Path(transcript_path) if transcript_path else (BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl")
+    if not p.is_file():
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            raw_lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+
+    user_prompts: list[dict[str, str]] = []
+    last_assistant = ""
+    last_assistant_time = ""
+    model = ""
+
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        step_type = obj.get("type", "")
+        content = obj.get("content", "")
+        created_at = obj.get("created_at", "")
+        if step_type == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
+            cleaned = clean_user_prompt(content)
+            if cleaned:
+                user_prompts.append({"text": cleaned[:800], "created_at": created_at})
+        elif step_type == "PLANNER_RESPONSE":
+            if obj.get("model"):
+                model = str(obj["model"])
+            if content and str(content).strip():
+                last_assistant = str(content).strip()
+                last_assistant_time = created_at
+
+    return {
+        "user_prompts": user_prompts[-4:],
+        "last_assistant": last_assistant[:4000],
+        "last_assistant_time": last_assistant_time,
+        "model": model,
+        "transcript_exists": True,
+    }
+
+
+def _extract_codex_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                t = item.get("text") or item.get("input_text") or item.get("output_text")
+                if t:
+                    parts.append(str(t))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def read_codex_rollout_tail(rollout_path: str | None, max_bytes: int = 393216) -> dict[str, Any]:
+    """Read tail of Codex rollout-*.jsonl to extract recent user prompts & latest assistant message."""
+    if not rollout_path:
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+    p = Path(rollout_path)
+    if not p.is_file():
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            raw_lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+
+    user_prompts: list[dict[str, str]] = []
+    last_assistant = ""
+    model = ""
+
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        top_type = obj.get("type", "")
+        ts = str(obj.get("timestamp") or "")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+
+        if top_type == "token_usage_record" and payload.get("model"):
+            model = str(payload["model"])
+        elif top_type == "turn_context" and payload.get("model"):
+            model = str(payload["model"])
+        elif top_type == "event_msg":
+            ptype = payload.get("type")
+            if ptype == "task_complete" and payload.get("last_agent_message"):
+                last_assistant = str(payload["last_agent_message"]).strip()
+            elif ptype == "user_message" and payload.get("message"):
+                cleaned = clean_user_prompt(str(payload["message"]))
+                if cleaned:
+                    user_prompts.append({"text": cleaned[:800], "created_at": ts})
+        elif top_type == "response_item" and payload.get("type") == "message":
+            role = payload.get("role")
+            txt = _extract_codex_content_text(payload.get("content"))
+            if not txt:
+                continue
+            if role == "user":
+                # Skip system/developer injected instructions
+                if not txt.startswith("<environment_context>") and not txt.startswith("# AGENTS.md"):
+                    cleaned = clean_user_prompt(txt)
+                    if cleaned and (not user_prompts or user_prompts[-1]["text"] != cleaned[:800]):
+                        user_prompts.append({"text": cleaned[:800], "created_at": ts})
+            elif role == "assistant":
+                last_assistant = txt
+
+    return {
+        "user_prompts": user_prompts[-4:],
+        "last_assistant": last_assistant[:4000],
+        "model": model,
+        "transcript_exists": True,
+    }
+
+
+def _find_workbuddy_jsonl(wb_dir: Path, session_id: str) -> Path | None:
+    proj_root = wb_dir / "projects"
+    if not proj_root.is_dir():
+        return None
+    for p in proj_root.glob(f"*/{session_id}.jsonl"):
+        if p.is_file():
+            return p
+    return None
+
+
+def read_workbuddy_jsonl_tail(wb_dir: Path | None, session_id: str, max_bytes: int = 262144) -> dict[str, Any]:
+    """Read tail of WorkBuddy projects/*/<session_id>.jsonl."""
+    p: Path | None = None
+    if wb_dir:
+        p = _find_workbuddy_jsonl(wb_dir, session_id)
+    if p is None:
+        for candidate_dir, _ in WORKBUDDY_DIRS:
+            p = _find_workbuddy_jsonl(candidate_dir, session_id)
+            if p:
+                break
+    if not p or not p.is_file():
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            raw_lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return {"user_prompts": [], "last_assistant": "", "model": "", "transcript_exists": False}
+
+    user_prompts: list[dict[str, str]] = []
+    last_assistant = ""
+
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") != "message":
+            continue
+        role = obj.get("role")
+        txt = _extract_codex_content_text(obj.get("content"))
+        if not txt:
+            continue
+        # Strip WorkBuddy XML wrappers
+        txt = re.sub(r"<(?:system-reminder|environment_context|user_info|cb_summary)\b[^>]*>.*?</(?:system-reminder|environment_context|user_info|cb_summary)>", "", txt, flags=re.DOTALL)
+        txt = re.sub(r"</?user_query>", "", txt).strip()
+        if not txt:
+            continue
+        ts = str(obj.get("timestamp") or "")
+        if role == "user":
+            user_prompts.append({"text": txt[:800], "created_at": ts})
+        elif role == "assistant":
+            last_assistant = txt
+
+    return {
+        "user_prompts": user_prompts[-4:],
+        "last_assistant": last_assistant[:4000],
+        "model": "",
+        "transcript_exists": True,
+    }
+
+
+def copy_to_clipboard(text: str) -> bool:
+    env = os.environ.copy()
+    env["LANG"] = "en_US.UTF-8"
+    env["LC_ALL"] = "en_US.UTF-8"
+    cmds: list[list[str]] = []
+    if platform.system() == "Darwin":
+        cmds.append(["pbcopy"])
+    else:
+        for cand in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            if shutil.which(cand[0]):
+                cmds.append(cand)
+    for cmd in cmds:
+        try:
+            subprocess.run(cmd, input=text.encode("utf-8"), env=env, timeout=2.0, check=False)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+class TaskInboxStore:
+    def __init__(self, data_dir: str | None = None):
+        self.db_path = get_db_path(data_dir)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=3000;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_triage (
+                    conversation_id TEXT PRIMARY KEY,
+                    triage_state TEXT NOT NULL DEFAULT 'needs_review',
+                    reviewed_modified_at TEXT NOT NULL DEFAULT '',
+                    reviewed_at TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    title_override TEXT NOT NULL DEFAULT '',
+                    project_name TEXT NOT NULL DEFAULT '',
+                    workspace_path TEXT NOT NULL DEFAULT '',
+                    last_user_prompt TEXT NOT NULL DEFAULT '',
+                    last_assistant_summary TEXT NOT NULL DEFAULT '',
+                    last_termination_reason TEXT NOT NULL DEFAULT '',
+                    git_dirty_count INTEGER NOT NULL DEFAULT -1,
+                    hook_status TEXT NOT NULL DEFAULT '',
+                    hook_updated_at TEXT NOT NULL DEFAULT '',
+                    transcript_path TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'antigravity'
+                );
+                """
+            )
+            # Safe migration for existing DB created by v1
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(task_triage)").fetchall()}
+            if "source" not in cols:
+                conn.execute("ALTER TABLE task_triage ADD COLUMN source TEXT NOT NULL DEFAULT 'antigravity';")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reply_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    output TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_conv ON task_events(conversation_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_created ON task_events(created_at);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_reply_jobs_conv ON reply_jobs(conversation_id);")
+
+    def record_hook_event(self, payload: dict[str, Any]) -> None:
+        conv_id = str(payload.get("conversationId") or "").strip()
+        if not conv_id:
+            return
+        event_name = str(payload.get("hookEventName") or "").strip()
+        workspace_paths = payload.get("workspacePaths") or []
+        if not workspace_paths and payload.get("cwd"):
+            workspace_paths = [payload["cwd"]]
+        project_name, workspace_path = extract_project_from_uris(workspace_paths)
+        last_user_input = clean_user_prompt(payload.get("lastUserInput") or "")
+        transcript_path = str(payload.get("transcriptPath") or "")
+        now_iso = utc_now_iso()
+
+        hook_status = ""
+        termination_reason = ""
+        summary = ""
+        git_dirty = -1
+        new_triage_state: str | None = None
+
+        if event_name in ("SessionStart", "PreInvocation"):
+            hook_status = "running"
+        elif event_name == "Stop":
+            termination_reason = str(payload.get("terminationReason") or "")
+            fully_idle = payload.get("fullyIdle", True)
+            if not fully_idle:
+                hook_status = "running"
+            elif termination_reason == "ERROR":
+                hook_status = "error"
+                new_triage_state = "needs_review"
+            else:
+                hook_status = "idle"
+                new_triage_state = "needs_review"
+
+            tail = read_transcript_tail(conv_id, transcript_path or None, max_bytes=98304)
+            if tail["last_assistant"]:
+                summary = tail["last_assistant"][:400]
+            if not last_user_input and tail["user_prompts"]:
+                last_user_input = tail["user_prompts"][-1]["text"][:400]
+            if workspace_path:
+                git_dirty, _ = check_git_dirty(workspace_path, timeout_sec=0.35)
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM task_triage WHERE conversation_id = ?",
+                (conv_id,),
+            ).fetchone()
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO task_triage (
+                        conversation_id, triage_state, project_name, workspace_path,
+                        last_user_prompt, last_assistant_summary, last_termination_reason,
+                        git_dirty_count, hook_status, hook_updated_at, transcript_path, created_at, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'antigravity')
+                    """,
+                    (
+                        conv_id,
+                        new_triage_state or "needs_review",
+                        project_name,
+                        workspace_path,
+                        last_user_input[:500],
+                        summary,
+                        termination_reason,
+                        git_dirty,
+                        hook_status,
+                        now_iso,
+                        transcript_path,
+                        now_iso,
+                    ),
+                )
+            else:
+                triage_state = existing["triage_state"]
+                if new_triage_state and triage_state != "muted":
+                    if triage_state == "done":
+                        triage_state = "needs_review"
+
+                conn.execute(
+                    """
+                    UPDATE task_triage SET
+                        triage_state = ?,
+                        project_name = CASE WHEN ? != '' AND ? != '通用对话' THEN ? ELSE project_name END,
+                        workspace_path = CASE WHEN ? != '' THEN ? ELSE workspace_path END,
+                        last_user_prompt = CASE WHEN ? != '' THEN ? ELSE last_user_prompt END,
+                        last_assistant_summary = CASE WHEN ? != '' THEN ? ELSE last_assistant_summary END,
+                        last_termination_reason = CASE WHEN ? != '' THEN ? ELSE last_termination_reason END,
+                        git_dirty_count = CASE WHEN ? >= 0 THEN ? ELSE git_dirty_count END,
+                        hook_status = CASE WHEN ? != '' THEN ? ELSE hook_status END,
+                        hook_updated_at = ?,
+                        transcript_path = CASE WHEN ? != '' THEN ? ELSE transcript_path END
+                    WHERE conversation_id = ?
+                    """,
+                    (
+                        triage_state,
+                        project_name, project_name, project_name,
+                        workspace_path, workspace_path,
+                        last_user_input[:500], last_user_input[:500],
+                        summary, summary,
+                        termination_reason, termination_reason,
+                        git_dirty, git_dirty,
+                        hook_status, hook_status,
+                        now_iso,
+                        transcript_path, transcript_path,
+                        conv_id,
+                    ),
+                )
+
+            conn.execute(
+                "INSERT INTO task_events (conversation_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+                (conv_id, event_name or "hook", termination_reason or hook_status, now_iso),
+            )
+
+    def _read_agy_summaries(self, limit: int = 200) -> dict[str, dict[str, Any]]:
+        if not SUMMARIES_DB_PATH.is_file():
+            return {}
+        try:
+            uri = f"file:{SUMMARIES_DB_PATH}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT
+                    conversation_id, title, preview, step_count,
+                    last_modified_time, workspace_uris, status,
+                    parent_conversation_id, nesting_depth,
+                    not_fully_idle, killed, last_user_input_time
+                FROM conversation_summaries
+                WHERE nesting_depth = 0
+                  AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
+                  AND (killed = 0 OR killed IS NULL)
+                ORDER BY last_modified_time DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            conn.close()
+        except Exception:
+            return {}
+
+        result: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            d["_source"] = "antigravity"
+            result[str(r["conversation_id"])] = d
+        return result
+
+    def _read_codex_threads(self, limit: int = 180) -> dict[str, dict[str, Any]]:
+        if not CODEX_STATE_DB_PATH.is_file():
+            return {}
+        try:
+            uri = f"file:{CODEX_STATE_DB_PATH}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT
+                    id, rollout_path, created_at, updated_at,
+                    created_at_ms, updated_at_ms, recency_at_ms,
+                    cwd, title, name, preview, first_user_message,
+                    archived, model, git_branch, is_pinned,
+                    attached_thread_parent_id
+                FROM threads
+                WHERE (archived = 0 OR archived IS NULL)
+                  AND (attached_thread_parent_id IS NULL OR attached_thread_parent_id = '')
+                ORDER BY COALESCE(NULLIF(updated_at_ms, 0), updated_at * 1000) DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            conn.close()
+        except Exception:
+            return {}
+
+        result: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            d["_source"] = "codex"
+            result[str(r["id"])] = d
+        return result
+
+    def _read_workbuddy_sessions(self, limit: int = 180) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        for wb_dir, app_name in WORKBUDDY_DIRS:
+            db_path = wb_dir / "workbuddy.db"
+            if not db_path.is_file():
+                continue
+            try:
+                uri = f"file:{db_path}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT
+                        id, cwd, title, custom_title, status,
+                        created_at, updated_at, last_activity_at,
+                        model, is_background_automation
+                    FROM sessions
+                    WHERE deleted_at IS NULL
+                      AND (is_background_automation IS NULL OR is_background_automation = 0)
+                    ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                conn.close()
+            except Exception:
+                continue
+            for r in rows:
+                d = dict(r)
+                d["_source"] = "workbuddy"
+                d["_wb_dir"] = str(wb_dir)
+                d["_wb_app_name"] = app_name
+                result[str(r["id"])] = d
+        return result
+
+    def _load_triage_map(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM task_triage").fetchall()
+        return {str(r["conversation_id"]): dict(r) for r in rows}
+
+    def _load_latest_reply_jobs(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.* FROM reply_jobs r
+                INNER JOIN (
+                    SELECT conversation_id, MAX(started_at) AS max_started
+                    FROM reply_jobs
+                    GROUP BY conversation_id
+                ) latest
+                ON r.conversation_id = latest.conversation_id AND r.started_at = latest.max_started
+                """
+            ).fetchall()
+        return {str(r["conversation_id"]): dict(r) for r in rows}
+
+    def list_tasks(
+        self,
+        range_filter: str = "today",
+        project_filter: str = "",
+        state_filter: str = "all",
+        source_filter: str = "all",
+        query: str = "",
+        include_muted: bool = False,
+    ) -> dict[str, Any]:
+        agy_map = self._read_agy_summaries(limit=200)
+        codex_map = self._read_codex_threads(limit=180)
+        wb_map = self._read_workbuddy_sessions(limit=180)
+        triage_map = self._load_triage_map()
+        reply_jobs_map = self._load_latest_reply_jobs()
+
+        today_start = local_today_start_utc()
+        now = utc_now()
+
+        if range_filter == "3d":
+            cutoff = today_start - timedelta(days=2)
+        elif range_filter == "7d":
+            cutoff = today_start - timedelta(days=6)
+        elif range_filter == "all":
+            cutoff = None
+        else:
+            range_filter = "today"
+            cutoff = today_start
+
+        all_ids = set(agy_map.keys()) | set(codex_map.keys()) | set(wb_map.keys()) | set(triage_map.keys())
+        raw_items: list[dict[str, Any]] = []
+
+        with _ACTIVE_JOBS_LOCK:
+            active_reply_ids = set(_ACTIVE_CONVS)
+
+        for cid in all_ids:
+            agy = agy_map.get(cid)
+            cdx = codex_map.get(cid)
+            wb = wb_map.get(cid)
+            tri = triage_map.get(cid)
+            rjob = reply_jobs_map.get(cid)
+
+            if cdx is not None:
+                source = "codex"
+            elif wb is not None:
+                source = "workbuddy"
+            elif agy is not None:
+                source = "antigravity"
+            else:
+                source = (tri.get("source") if tri else None) or "antigravity"
+
+            # Timestamps
+            if source == "codex" and cdx:
+                nat_mod_dt = parse_dt(cdx.get("updated_at_ms") or cdx.get("updated_at"))
+                nat_user_dt = parse_dt(cdx.get("recency_at_ms") or cdx.get("updated_at_ms") or cdx.get("updated_at"))
+            elif source == "workbuddy" and wb:
+                nat_mod_dt = parse_dt(wb.get("last_activity_at") or wb.get("updated_at") or wb.get("created_at"))
+                nat_user_dt = parse_dt(wb.get("created_at") or wb.get("last_activity_at"))
+            elif agy:
+                nat_mod_dt = parse_dt(agy.get("last_modified_time"))
+                nat_user_dt = parse_dt(agy.get("last_user_input_time"))
+            else:
+                nat_mod_dt = None
+                nat_user_dt = None
+
+            hook_dt = parse_dt(tri["hook_updated_at"]) if tri else None
+            rev_dt = parse_dt(tri["reviewed_at"]) if tri else None
+            rev_mod_dt = parse_dt(tri["reviewed_modified_at"]) if tri else None
+
+            activity_candidates = [d for d in (nat_mod_dt, nat_user_dt, hook_dt) if d]
+            last_activity_dt = max(activity_candidates) if activity_candidates else None
+            if not last_activity_dt:
+                continue
+
+            # Project & workspace
+            if source == "codex" and cdx:
+                project_name, workspace_path = extract_project_from_uris(cdx.get("cwd"))
+            elif source == "workbuddy" and wb:
+                project_name, workspace_path = extract_project_from_uris(wb.get("cwd"))
+            elif agy and agy.get("workspace_uris"):
+                project_name, workspace_path = extract_project_from_uris(agy["workspace_uris"])
+            elif tri and (tri.get("project_name") or tri.get("workspace_path")):
+                project_name = tri.get("project_name") or "通用对话"
+                workspace_path = tri.get("workspace_path") or ""
+            else:
+                project_name, workspace_path = ("通用对话", "")
+
+            # Title & preview
+            if tri and tri.get("title_override"):
+                raw_title = tri["title_override"]
+            elif source == "codex" and cdx:
+                raw_title = clean_codex_title(
+                    cdx.get("name"), cdx.get("title"), cdx.get("preview"), cdx.get("first_user_message"), cid
+                )
+            elif source == "workbuddy" and wb:
+                raw_title = (str(wb.get("custom_title") or "").strip() or str(wb.get("title") or "").strip() or f"WB {cid[:8]}")
+            elif agy and agy.get("title"):
+                raw_title = str(agy["title"]).strip()
+            elif tri and tri.get("last_user_prompt"):
+                raw_title = tri["last_user_prompt"][:60].replace("\n", " ")
+            else:
+                raw_title = f"对话 {cid[:8]}"
+
+            preview = ""
+            if tri and tri.get("last_assistant_summary"):
+                preview = tri["last_assistant_summary"]
+            elif source == "codex" and cdx:
+                preview = clean_user_prompt(cdx.get("preview") or cdx.get("first_user_message") or "")
+            elif source == "workbuddy" and wb:
+                preview = f"模型: {wb.get('model')}" if wb.get("model") else ""
+            elif agy and agy.get("preview"):
+                preview = clean_user_prompt(str(agy["preview"]))
+            elif tri and tri.get("last_user_prompt"):
+                preview = tri["last_user_prompt"]
+
+            # Effective state machine
+            is_running = cid in active_reply_ids
+            if not is_running and source == "antigravity" and agy:
+                if agy.get("status") == "CASCADE_RUN_STATUS_RUNNING" or bool(agy.get("not_fully_idle")):
+                    is_running = True
+            elif not is_running and source == "workbuddy" and wb:
+                # Only treat WB 'active' as running if touched within the last 90 seconds
+                if wb.get("status") == "active" and nat_mod_dt and (now - nat_mod_dt).total_seconds() < 90:
+                    is_running = True
+            elif not is_running and tri and tri.get("hook_status") == "running" and hook_dt and (now - hook_dt).total_seconds() < 1800:
+                is_running = True
+
+            is_active_today = (
+                (nat_user_dt is not None and nat_user_dt >= today_start)
+                or (nat_mod_dt is not None and nat_mod_dt >= today_start)
+                or (hook_dt is not None and hook_dt >= today_start)
+                or (rev_dt is not None and rev_dt >= today_start)
+            )
+
+            stored_state = tri["triage_state"] if tri else None
+            has_new_output_since_review = False
+            if nat_mod_dt and rev_mod_dt and (nat_mod_dt - rev_mod_dt).total_seconds() > 3:
+                has_new_output_since_review = True
+            elif hook_dt and rev_dt and (hook_dt - rev_dt).total_seconds() > 3 and tri and tri.get("hook_status") in ("idle", "error"):
+                has_new_output_since_review = True
+
+            wb_is_error = (
+                source == "workbuddy"
+                and wb is not None
+                and wb.get("status") == "error"
+                and is_active_today
+                and (not rev_dt or (nat_mod_dt and nat_mod_dt > rev_dt))
+            )
+
+            if is_running:
+                effective_state = "running"
+            elif stored_state == "muted":
+                effective_state = "muted"
+            elif wb_is_error or (tri and tri.get("last_termination_reason") == "ERROR" and (not rev_dt or (hook_dt and hook_dt > rev_dt))):
+                effective_state = "error"
+            elif stored_state is None:
+                effective_state = "needs_review" if is_active_today else "done"
+            else:
+                if stored_state == "done" and has_new_output_since_review:
+                    effective_state = "needs_review"
+                else:
+                    effective_state = stored_state
+
+            if effective_state == "muted" and not include_muted:
+                continue
+
+            # Range filter
+            in_range = True
+            if cutoff is not None:
+                in_time_window = (last_activity_dt >= cutoff) or (rev_dt is not None and rev_dt >= cutoff)
+                is_pinned_open = effective_state in ("running", "error", "follow_up") or (
+                    effective_state == "needs_review" and stored_state == "needs_review"
+                )
+                in_range = in_time_window or is_pinned_open
+
+            if not in_range:
+                continue
+
+            time_meta = format_local_time(last_activity_dt)
+            wait_minutes = 0
+            if effective_state in ("needs_review", "error") and last_activity_dt:
+                wait_minutes = max(0, int((now - last_activity_dt).total_seconds() // 60))
+
+            source_label = "Codex" if source == "codex" else ("WB" if source == "workbuddy" else "AGY")
+
+            raw_items.append(
+                {
+                    "conversation_id": cid,
+                    "source": source,
+                    "source_label": source_label,
+                    "can_inline_reply": source == "codex",
+                    "title": raw_title,
+                    "preview": preview[:220],
+                    "project_name": project_name,
+                    "workspace_path": workspace_path,
+                    "effective_state": effective_state,
+                    "stored_state": stored_state or "",
+                    "is_running": is_running,
+                    "starred": bool(tri["starred"]) if tri else False,
+                    "note": (tri["note"] if tri else "") or "",
+                    "last_user_prompt": (tri["last_user_prompt"] if tri else "") or "",
+                    "last_termination_reason": (tri["last_termination_reason"] if tri else "") or "",
+                    "git_dirty_count": int(tri["git_dirty_count"]) if tri and tri["git_dirty_count"] is not None else -1,
+                    "git_branch": (cdx.get("git_branch") if cdx else "") or "",
+                    "wb_app_name": (wb.get("_wb_app_name") if wb else "") or "WorkBuddy",
+                    "last_activity_iso": dt_to_iso(last_activity_dt),
+                    "last_activity_display": time_meta["display"],
+                    "last_activity_relative": time_meta["relative"],
+                    "asked_today": bool(nat_user_dt and nat_user_dt >= today_start),
+                    "reviewed_today": bool(rev_dt and rev_dt >= today_start),
+                    "wait_minutes": wait_minutes,
+                    "reply_job": {
+                        "status": rjob["status"],
+                        "prompt": rjob["prompt"][:120],
+                        "error": rjob["error"][:200],
+                        "started_at": rjob["started_at"],
+                    }
+                    if rjob and rjob["status"] in ("running", "error")
+                    else None,
+                }
+            )
+
+        # Source counts (before source_filter)
+        source_counts = {
+            "all": len(raw_items),
+            "antigravity": sum(1 for x in raw_items if x["source"] == "antigravity"),
+            "codex": sum(1 for x in raw_items if x["source"] == "codex"),
+            "workbuddy": sum(1 for x in raw_items if x["source"] == "workbuddy"),
+        }
+
+        # Apply source_filter
+        if source_filter and source_filter in ("antigravity", "codex", "workbuddy"):
+            scoped = [x for x in raw_items if x["source"] == source_filter]
+        else:
+            source_filter = "all"
+            scoped = raw_items
+
+        projects_counter: dict[str, int] = {}
+        for x in scoped:
+            projects_counter[x["project_name"]] = projects_counter.get(x["project_name"], 0) + 1
+
+        # Project & query filters
+        items: list[dict[str, Any]] = []
+        for x in scoped:
+            if project_filter and x["project_name"] != project_filter:
+                continue
+            if query:
+                q_low = query.lower()
+                haystack = " ".join([
+                    x["title"],
+                    x["preview"],
+                    x["project_name"],
+                    x["note"],
+                    x["last_user_prompt"],
+                    x["source_label"],
+                    x["conversation_id"],
+                ]).lower()
+                if q_low not in haystack:
+                    continue
+            items.append(x)
+
+        counts = {
+            "all": len(items),
+            "running": sum(1 for x in items if x["effective_state"] == "running"),
+            "error": sum(1 for x in items if x["effective_state"] == "error"),
+            "needs_review": sum(1 for x in items if x["effective_state"] == "needs_review"),
+            "follow_up": sum(1 for x in items if x["effective_state"] == "follow_up"),
+            "done": sum(1 for x in items if x["effective_state"] == "done"),
+        }
+        counts["pending_total"] = counts["needs_review"] + counts["error"]
+
+        if state_filter and state_filter != "all":
+            if state_filter == "pending":
+                filtered = [x for x in items if x["effective_state"] in ("needs_review", "error")]
+            else:
+                filtered = [x for x in items if x["effective_state"] == state_filter]
+        else:
+            filtered = items
+
+        state_rank = {
+            "error": 0,
+            "running": 1,
+            "needs_review": 2,
+            "follow_up": 3,
+            "done": 4,
+            "muted": 5,
+        }
+        filtered.sort(
+            key=lambda x: (
+                state_rank.get(x["effective_state"], 9),
+                0 if x["starred"] else 1,
+                -(parse_dt(x["last_activity_iso"]).timestamp() if parse_dt(x["last_activity_iso"]) else 0.0),
+            )
+        )
+
+        projects = [
+            {"name": k, "count": v}
+            for k, v in sorted(projects_counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+
+        return {
+            "generated_at": utc_now_iso(),
+            "range": range_filter,
+            "source_filter": source_filter,
+            "source_counts": source_counts,
+            "counts": counts,
+            "projects": projects,
+            "items": filtered[:160],
+        }
+
+    def update_task(
+        self,
+        conversation_id: str,
+        triage_state: str | None = None,
+        note: str | None = None,
+        starred: bool | None = None,
+        title_override: str | None = None,
+    ) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        if not cid:
+            raise ValueError("conversation_id is required")
+        if triage_state is not None and triage_state not in VALID_TRIAGE_STATES:
+            raise ValueError(f"Invalid triage_state: {triage_state}")
+
+        agy_map = self._read_agy_summaries(limit=250)
+        codex_map = self._read_codex_threads(limit=250)
+        wb_map = self._read_workbuddy_sessions(limit=250)
+        agy = agy_map.get(cid)
+        cdx = codex_map.get(cid)
+        wb = wb_map.get(cid)
+
+        if cdx is not None:
+            source = "codex"
+            nat_mod_iso = dt_to_iso(parse_dt(cdx.get("updated_at_ms") or cdx.get("updated_at"))) or utc_now_iso()
+            project_name, workspace_path = extract_project_from_uris(cdx.get("cwd"))
+        elif wb is not None:
+            source = "workbuddy"
+            nat_mod_iso = dt_to_iso(parse_dt(wb.get("last_activity_at") or wb.get("updated_at") or wb.get("created_at"))) or utc_now_iso()
+            project_name, workspace_path = extract_project_from_uris(wb.get("cwd"))
+        elif agy is not None:
+            source = "antigravity"
+            nat_mod_iso = dt_to_iso(parse_dt(agy.get("last_modified_time"))) or utc_now_iso()
+            project_name, workspace_path = extract_project_from_uris(agy.get("workspace_uris"))
+        else:
+            source = "antigravity"
+            nat_mod_iso = utc_now_iso()
+            project_name, workspace_path = ("通用对话", "")
+
+        now_iso = utc_now_iso()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM task_triage WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+
+            if existing is None:
+                final_state = triage_state or "needs_review"
+                reviewed_mod = nat_mod_iso if final_state in ("done", "follow_up", "muted") else ""
+                reviewed_at = now_iso if final_state in ("done", "follow_up", "muted") else ""
+                conn.execute(
+                    """
+                    INSERT INTO task_triage (
+                        conversation_id, triage_state, reviewed_modified_at, reviewed_at,
+                        note, starred, title_override, project_name, workspace_path, created_at, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        final_state,
+                        reviewed_mod,
+                        reviewed_at,
+                        note if note is not None else "",
+                        1 if starred else 0,
+                        title_override if title_override is not None else "",
+                        project_name,
+                        workspace_path,
+                        now_iso,
+                        source,
+                    ),
+                )
+            else:
+                new_state = triage_state if triage_state is not None else existing["triage_state"]
+                new_note = note if note is not None else existing["note"]
+                new_starred = (1 if starred else 0) if starred is not None else existing["starred"]
+                new_title = title_override if title_override is not None else existing["title_override"]
+                reviewed_mod = existing["reviewed_modified_at"]
+                reviewed_at = existing["reviewed_at"]
+                if triage_state is not None:
+                    if triage_state in ("done", "follow_up", "muted"):
+                        reviewed_mod = nat_mod_iso
+                        reviewed_at = now_iso
+                    elif triage_state == "needs_review":
+                        reviewed_mod = ""
+                        reviewed_at = now_iso
+
+                conn.execute(
+                    """
+                    UPDATE task_triage SET
+                        triage_state = ?,
+                        reviewed_modified_at = ?,
+                        reviewed_at = ?,
+                        note = ?,
+                        starred = ?,
+                        title_override = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (new_state, reviewed_mod, reviewed_at, new_note, new_starred, new_title, cid),
+                )
+
+            if triage_state is not None:
+                conn.execute(
+                    "INSERT INTO task_events (conversation_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+                    (cid, "triage", triage_state, now_iso),
+                )
+
+        return {"ok": True, "conversation_id": cid, "triage_state": triage_state}
+
+    def bulk_mark_done(self, conversation_ids: list[str]) -> dict[str, Any]:
+        count = 0
+        for cid in conversation_ids:
+            if cid and cid.strip():
+                self.update_task(cid.strip(), triage_state="done")
+                count += 1
+        return {"ok": True, "updated": count}
+
+    def get_task_detail(self, conversation_id: str) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        agy_map = self._read_agy_summaries(limit=250)
+        codex_map = self._read_codex_threads(limit=250)
+        wb_map = self._read_workbuddy_sessions(limit=250)
+        agy = agy_map.get(cid)
+        cdx = codex_map.get(cid)
+        wb = wb_map.get(cid)
+        triage_map = self._load_triage_map()
+        tri = triage_map.get(cid)
+
+        if cdx is not None:
+            source = "codex"
+        elif wb is not None:
+            source = "workbuddy"
+        else:
+            source = (tri.get("source") if tri else None) or "antigravity"
+
+        workspace_path = ""
+        project_name = "通用对话"
+        title = f"对话 {cid[:8]}"
+
+        if source == "codex" and cdx:
+            project_name, workspace_path = extract_project_from_uris(cdx.get("cwd"))
+            title = (tri.get("title_override") if tri and tri.get("title_override") else None) or clean_codex_title(
+                cdx.get("name"), cdx.get("title"), cdx.get("preview"), cdx.get("first_user_message"), cid
+            )
+            tail = read_codex_rollout_tail(cdx.get("rollout_path"))
+            if not tail["user_prompts"] and cdx.get("first_user_message"):
+                cleaned_first = clean_user_prompt(cdx.get("first_user_message"))
+                if cleaned_first:
+                    tail["user_prompts"] = [{"text": cleaned_first[:800], "created_at": ""}]
+            model = tail.get("model") or (cdx.get("model") or "")
+        elif source == "workbuddy" and wb:
+            project_name, workspace_path = extract_project_from_uris(wb.get("cwd"))
+            title = (tri.get("title_override") if tri and tri.get("title_override") else None) or (
+                str(wb.get("custom_title") or "").strip() or str(wb.get("title") or "").strip() or f"WB {cid[:8]}"
+            )
+            wb_dir = Path(wb["_wb_dir"]) if wb.get("_wb_dir") else None
+            tail = read_workbuddy_jsonl_tail(wb_dir, cid)
+            model = str(wb.get("model") or "")
+        else:
+            if agy and agy.get("workspace_uris"):
+                project_name, workspace_path = extract_project_from_uris(agy["workspace_uris"])
+            elif tri:
+                project_name = tri.get("project_name") or "通用对话"
+                workspace_path = tri.get("workspace_path") or ""
+            title = (tri.get("title_override") if tri and tri.get("title_override") else None) or (
+                agy.get("title") if agy and agy.get("title") else title
+            )
+            transcript_path = tri.get("transcript_path") if tri else None
+            tail = read_transcript_tail(cid, transcript_path or None, max_bytes=262144)
+            model = tail.get("model", "")
+
+        git_count, git_files = (-1, [])
+        if workspace_path:
+            git_count, git_files = check_git_dirty(workspace_path, timeout_sec=0.5)
+            if tri is not None and git_count >= 0:
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE task_triage SET git_dirty_count = ? WHERE conversation_id = ?",
+                        (git_count, cid),
+                    )
+
+        with self._connect() as conn:
+            rjob = conn.execute(
+                "SELECT * FROM reply_jobs WHERE conversation_id = ? ORDER BY started_at DESC LIMIT 1",
+                (cid,),
+            ).fetchone()
+
+        source_label = "Codex" if source == "codex" else ("WB" if source == "workbuddy" else "AGY")
+        return {
+            "conversation_id": cid,
+            "source": source,
+            "source_label": source_label,
+            "can_inline_reply": source == "codex",
+            "title": title,
+            "project_name": project_name,
+            "workspace_path": workspace_path,
+            "note": (tri.get("note") if tri else "") or "",
+            "model": model,
+            "user_prompts": tail.get("user_prompts", []),
+            "last_assistant": tail.get("last_assistant", ""),
+            "git_dirty_count": git_count,
+            "git_dirty_files": git_files,
+            "conversation_link": f"conversation://{cid}" if source == "antigravity" else cid,
+            "latest_reply_job": dict(rjob) if rjob else None,
+        }
+
+    def open_project(self, workspace_path: str) -> dict[str, Any]:
+        p = (workspace_path or "").strip()
+        if not p or not os.path.isdir(p):
+            return {"ok": False, "error": "工作区目录不存在"}
+        try:
+            opener = "open" if platform.system() == "Darwin" else "xdg-open"
+            subprocess.Popen([opener, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True, "path": p}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def focus_app(self, source: str, title: str = "", conversation_id: str = "") -> dict[str, Any]:
+        copied = False
+        is_macos = platform.system() == "Darwin"
+        try:
+            if source == "codex":
+                copy_target = conversation_id or title
+                if copy_target:
+                    copied = copy_to_clipboard(copy_target)
+                if is_macos:
+                    app_name = "Codex" if Path("/Applications/Codex.app").exists() else "ChatGPT"
+                    subprocess.Popen(["open", "-a", app_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {
+                    "ok": True,
+                    "copied": copied,
+                    "hint": "已切到 Codex 并复制纯会话 ID，直接粘贴搜索即可定位",
+                }
+            elif source == "workbuddy":
+                if title:
+                    copied = copy_to_clipboard(title)
+                wb_map = self._read_workbuddy_sessions(limit=250)
+                wb = wb_map.get(conversation_id)
+                app_name = (wb.get("_wb_app_name") if wb else None) or "WorkBuddy"
+                if is_macos:
+                    subprocess.Popen(["open", "-a", app_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {
+                    "ok": True,
+                    "copied": copied,
+                    "hint": f"已切到 {app_name} 并复制标题，方便定位原对话",
+                }
+            else:
+                if title:
+                    copied = copy_to_clipboard(title)
+                if is_macos:
+                    subprocess.Popen(["open", "-a", "Antigravity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {
+                    "ok": True,
+                    "copied": copied,
+                    "hint": "已切到 Antigravity 并复制标题，按 Cmd+K → Cmd+V → 回车直达原对话",
+                }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def start_codex_reply(self, conversation_id: str, prompt: str) -> dict[str, Any]:
+        """Run `codex exec resume <id>` asynchronously so the turn appends natively to the original Codex thread."""
+        cid = conversation_id.strip()
+        msg = (prompt or "").strip()
+        if not cid or not msg:
+            return {"ok": False, "error": "conversation_id 和追问内容不能为空"}
+
+        codex_map = self._read_codex_threads(limit=300)
+        cdx = codex_map.get(cid)
+        if not cdx:
+            return {"ok": False, "error": "未在本地 Codex 数据库中找到该会话"}
+
+        codex_bin = find_codex_bin()
+        if not codex_bin:
+            return {"ok": False, "error": "未找到 codex CLI（可设置环境变量 TASK_INBOX_CODEX_BIN）"}
+
+        with _ACTIVE_JOBS_LOCK:
+            if cid in _ACTIVE_CONVS:
+                return {"ok": False, "error": "该 Codex 对话已有续聊正在执行中，请稍候"}
+            _ACTIVE_CONVS.add(cid)
+
+        cwd = cdx.get("cwd") or str(Path.home())
+        if not os.path.isdir(cwd):
+            cwd = str(Path.home())
+
+        job_id = str(uuid.uuid4())
+        now_iso = utc_now_iso()
+        project_name, workspace_path = extract_project_from_uris(cwd)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO reply_jobs (job_id, conversation_id, source, prompt, status, started_at)
+                VALUES (?, ?, 'codex', ?, 'running', ?)
+                """,
+                (job_id, cid, msg, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO task_triage (
+                    conversation_id, triage_state, project_name, workspace_path,
+                    last_user_prompt, hook_status, hook_updated_at, created_at, source
+                ) VALUES (?, 'needs_review', ?, ?, ?, 'running', ?, ?, 'codex')
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    last_user_prompt = excluded.last_user_prompt,
+                    hook_status = 'running',
+                    hook_updated_at = excluded.hook_updated_at,
+                    source = 'codex'
+                """,
+                (cid, project_name, workspace_path, msg[:500], now_iso, now_iso),
+            )
+
+        def _worker() -> None:
+            out_file = tempfile.NamedTemporaryFile(prefix="codex_reply_", suffix=".txt", delete=False)
+            out_path = out_file.name
+            out_file.close()
+            try:
+                env = os.environ.copy()
+                extra_path = f"{Path.home() / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin"
+                env["PATH"] = f"{extra_path}:{env.get('PATH', '/usr/bin:/bin')}"
+                res = subprocess.run(
+                    [
+                        codex_bin,
+                        "exec",
+                        "resume",
+                        "--skip-git-repo-check",
+                        "--all",
+                        "-o",
+                        out_path,
+                        cid,
+                        "-",
+                    ],
+                    input=msg,
+                    text=True,
+                    capture_output=True,
+                    cwd=cwd,
+                    env=env,
+                    timeout=600,
+                    check=False,
+                )
+                last_msg = ""
+                if os.path.isfile(out_path):
+                    last_msg = Path(out_path).read_text(encoding="utf-8", errors="replace").strip()
+                finished_iso = utc_now_iso()
+                ok = res.returncode == 0
+                err_txt = "" if ok else ((res.stderr or res.stdout or f"exit {res.returncode}").strip()[-600:])
+                git_dirty, _ = check_git_dirty(cwd, timeout_sec=0.4)
+
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE reply_jobs
+                        SET status = ?, output = ?, error = ?, finished_at = ?
+                        WHERE job_id = ?
+                        """,
+                        ("done" if ok else "error", last_msg[:4000], err_txt, finished_iso, job_id),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE task_triage
+                        SET triage_state = CASE WHEN triage_state = 'muted' THEN 'muted' ELSE 'needs_review' END,
+                            last_assistant_summary = CASE WHEN ? != '' THEN ? ELSE last_assistant_summary END,
+                            last_termination_reason = ?,
+                            git_dirty_count = CASE WHEN ? >= 0 THEN ? ELSE git_dirty_count END,
+                            hook_status = ?,
+                            hook_updated_at = ?
+                        WHERE conversation_id = ?
+                        """,
+                        (
+                            last_msg[:400],
+                            last_msg[:400],
+                            "NO_TOOL_CALL" if ok else "ERROR",
+                            git_dirty,
+                            git_dirty,
+                            "idle" if ok else "error",
+                            finished_iso,
+                            cid,
+                        ),
+                    )
+            except Exception as e:
+                finished_iso = utc_now_iso()
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE reply_jobs SET status = 'error', error = ?, finished_at = ? WHERE job_id = ?",
+                        (str(e)[:600], finished_iso, job_id),
+                    )
+                    conn.execute(
+                        "UPDATE task_triage SET hook_status = 'error', last_termination_reason = 'ERROR', hook_updated_at = ? WHERE conversation_id = ?",
+                        (finished_iso, cid),
+                    )
+            finally:
+                try:
+                    os.unlink(out_path)
+                except OSError:
+                    pass
+                with _ACTIVE_JOBS_LOCK:
+                    _ACTIVE_CONVS.discard(cid)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        return {"ok": True, "job_id": job_id, "status": "running"}
