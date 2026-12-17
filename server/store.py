@@ -822,7 +822,7 @@ class TaskInboxStore:
                         workspace_path = CASE WHEN ? != '' THEN ? ELSE workspace_path END,
                         last_user_prompt = CASE WHEN ? != '' THEN ? ELSE last_user_prompt END,
                         last_assistant_summary = CASE WHEN ? != '' THEN ? ELSE last_assistant_summary END,
-                        last_termination_reason = CASE WHEN ? != '' THEN ? ELSE last_termination_reason END,
+                        last_termination_reason = CASE WHEN ? IN ('SessionStart', 'PreInvocation') THEN '' WHEN ? != '' THEN ? ELSE last_termination_reason END,
                         git_dirty_count = CASE WHEN ? >= 0 THEN ? ELSE git_dirty_count END,
                         hook_status = CASE WHEN ? != '' THEN ? ELSE hook_status END,
                         hook_updated_at = ?,
@@ -840,7 +840,7 @@ class TaskInboxStore:
                         workspace_path, workspace_path,
                         last_user_input[:500], last_user_input[:500],
                         summary, summary,
-                        termination_reason, termination_reason,
+                        event_name, termination_reason, termination_reason,
                         git_dirty, git_dirty,
                         hook_status, hook_status,
                         now_iso,
@@ -1178,11 +1178,11 @@ class TaskInboxStore:
                 effective_state = "muted"
             elif need_reason:
                 effective_state = "need"
+            elif is_running:
+                effective_state = "running"
             elif is_error_need:
                 effective_state = "need"
                 need_reason = "执行报错，需人工介入"
-            elif is_running:
-                effective_state = "running"
             elif stored_state is None:
                 effective_state = "needs_review" if is_active_today else "done"
             else:
