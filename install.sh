@@ -166,6 +166,30 @@ cat > "$INSTALL_DIR/hooks.json" <<EOF
         "timeout": 5
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${VENV_PY} ./server/hook_handler.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${VENV_PY} ./server/hook_handler.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",
@@ -178,7 +202,7 @@ cat > "$INSTALL_DIR/hooks.json" <<EOF
 EOF
 log "Generated mcp_config.json and hooks.json"
 
-# 6. Optional: register MCP server & /inbox skill in Codex (~/.codex)
+# 6. Optional: register MCP server, PermissionRequest hooks & /inbox skill in Codex (~/.codex)
 if [[ "$WITH_CODEX" -eq 1 && -d "$HOME/.codex" ]]; then
   mkdir -p "$HOME/.codex/skills"
   ln -sfn "$INSTALL_DIR/skills/inbox" "$HOME/.codex/skills/inbox"
@@ -210,6 +234,56 @@ cfg_path.write_text(new_text, encoding="utf-8")
 PY
     log "Updated ~/.codex/config.toml and linked ~/.codex/skills/inbox"
   fi
+
+  # Register Codex PermissionRequest / PostToolUse / Stop hooks cleanly without clobbering existing hooks
+  CODEX_HOOKS="$HOME/.codex/hooks.json"
+  "$VENV_PY" - "$CODEX_HOOKS" "$VENV_PY" "$INSTALL_DIR" "$DATA_DIR" <<'PY'
+import json, sys
+from pathlib import Path
+
+hooks_path = Path(sys.argv[1])
+venv_py, install_dir, data_dir = sys.argv[2], sys.argv[3], sys.argv[4]
+cmd = f'PLUGIN_DATA="{data_dir}" "{venv_py}" "{install_dir}/server/hook_handler.py"'
+
+if hooks_path.is_file():
+    try:
+        doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            doc = {}
+    except Exception:
+        doc = {}
+else:
+    doc = {}
+
+hooks_obj = doc.setdefault("hooks", {})
+if not isinstance(hooks_obj, dict):
+    hooks_obj = {}
+    doc["hooks"] = hooks_obj
+
+for event in ("PermissionRequest", "PostToolUse", "Stop"):
+    entries = hooks_obj.setdefault(event, [])
+    if not isinstance(entries, list):
+        entries = []
+        hooks_obj[event] = entries
+    # Remove any old task-inbox entry then append updated one
+    entries = [
+        e for e in entries
+        if not (isinstance(e, dict) and any("task-inbox/server/hook_handler.py" in str(h.get("command", "")) for h in (e.get("hooks") or []) if isinstance(h, dict)))
+    ]
+    entries.append({
+        "hooks": [
+            {
+                "type": "command",
+                "command": cmd,
+                "timeout": 5,
+            }
+        ]
+    })
+    hooks_obj[event] = entries
+
+hooks_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  log "Registered PermissionRequest/PostToolUse/Stop hooks in ~/.codex/hooks.json"
 fi
 
 # 7. Optional: compile & launch native macOS floating bubble app

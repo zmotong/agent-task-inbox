@@ -32,6 +32,27 @@ WORKBUDDY_DIRS: list[tuple[Path, str]] = [
 
 VALID_TRIAGE_STATES = {"needs_review", "follow_up", "done", "muted"}
 
+# Tools that commonly trigger user approval prompts in Antigravity / Codex
+APPROVAL_SENSITIVE_TOOLS = {
+    "run_command",
+    "write_file",
+    "edit_file",
+    "call_mcp_tool",
+    "Bash",
+    "shell",
+    "exec_command",
+    "apply_patch",
+    "write_stdin",
+}
+
+CONFIRM_QUESTION_TOOLS = {
+    "ask_question",
+    "request_user_input",
+    "AskUserQuestion",
+}
+
+PENDING_TOOL_NEED_DELAY_SEC = int(os.environ.get("TASK_INBOX_NEED_DELAY_SEC", "12"))
+
 
 def find_codex_bin() -> str | None:
     override = os.environ.get("TASK_INBOX_CODEX_BIN", "").strip()
@@ -441,6 +462,74 @@ def read_workbuddy_jsonl_tail(wb_dir: Path | None, session_id: str, max_bytes: i
     }
 
 
+def _extract_tool_detail(tool_name: str, args: Any) -> str:
+    if isinstance(args, str):
+        return args.strip().replace("\n", " ")[:160]
+    if not isinstance(args, dict):
+        return ""
+    for key in ("CommandLine", "command", "cmd", "Path", "path", "file_path", "ToolName", "ServerName", "Prompt", "question"):
+        val = args.get(key)
+        if val:
+            return str(val).strip().replace("\n", " ")[:160]
+    if isinstance(args.get("questions"), list) and args["questions"]:
+        q0 = args["questions"][0]
+        if isinstance(q0, dict) and q0.get("question"):
+            return str(q0["question"]).strip().replace("\n", " ")[:160]
+    return ""
+
+
+def check_workbuddy_pending_tool(wb_dir: Path | None, session_id: str, max_bytes: int = 16384) -> tuple[str, int] | None:
+    """Heuristic: check if WorkBuddy jsonl ends with an unpaired function_call waiting for result.
+    Returns (tool_name, elapsed_seconds) or None.
+    """
+    p: Path | None = None
+    if wb_dir:
+        p = _find_workbuddy_jsonl(wb_dir, session_id)
+    if p is None:
+        return None
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            raw_lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return None
+
+    open_calls: dict[str, tuple[str, datetime | None]] = {}
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        otype = obj.get("type")
+        if otype == "function_call":
+            cid = str(obj.get("callId") or obj.get("id") or "")
+            name = str(obj.get("name") or "tool")
+            ts = parse_dt(obj.get("timestamp"))
+            if cid:
+                open_calls[cid] = (name, ts)
+        elif otype == "function_call_result":
+            cid = str(obj.get("callId") or "")
+            open_calls.pop(cid, None)
+        elif otype == "message" and obj.get("role") == "assistant":
+            open_calls.clear()
+
+    if not open_calls:
+        return None
+    # Take the most recent open call
+    tool_name, ts = list(open_calls.values())[-1]
+    if not ts:
+        return None
+    elapsed = int((utc_now() - ts).total_seconds())
+    if 15 <= elapsed <= 1800:
+        return (tool_name, elapsed)
+    return None
+
+
 def copy_to_clipboard(text: str) -> bool:
     env = os.environ.copy()
     env["LANG"] = "en_US.UTF-8"
@@ -499,10 +588,19 @@ class TaskInboxStore:
                 );
                 """
             )
-            # Safe migration for existing DB created by v1
+            # Safe migration for existing DB created by earlier versions
             cols = {r[1] for r in conn.execute("PRAGMA table_info(task_triage)").fetchall()}
-            if "source" not in cols:
-                conn.execute("ALTER TABLE task_triage ADD COLUMN source TEXT NOT NULL DEFAULT 'antigravity';")
+            migrations = [
+                ("source", "TEXT NOT NULL DEFAULT 'antigravity'"),
+                ("pending_tool_id", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_tool_name", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_tool_detail", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_tool_at", "TEXT NOT NULL DEFAULT ''"),
+                ("approval_state", "TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE task_triage ADD COLUMN {col_name} {col_def};")
 
             conn.execute(
                 """
@@ -535,17 +633,119 @@ class TaskInboxStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_reply_jobs_conv ON reply_jobs(conversation_id);")
 
     def record_hook_event(self, payload: dict[str, Any]) -> None:
-        conv_id = str(payload.get("conversationId") or "").strip()
+        # Support both Antigravity (camelCase) and Codex (snake_case) hook payloads
+        is_codex_hook = ("session_id" in payload or "thread_id" in payload or "hook_event_name" in payload) and "conversationId" not in payload
+        source = "codex" if is_codex_hook else "antigravity"
+
+        conv_id = str(
+            payload.get("conversationId")
+            or payload.get("session_id")
+            or payload.get("thread_id")
+            or ""
+        ).strip()
         if not conv_id:
             return
-        event_name = str(payload.get("hookEventName") or "").strip()
+
+        event_name = str(
+            payload.get("hookEventName")
+            or payload.get("hook_event_name")
+            or ""
+        ).strip()
+
         workspace_paths = payload.get("workspacePaths") or []
         if not workspace_paths and payload.get("cwd"):
             workspace_paths = [payload["cwd"]]
         project_name, workspace_path = extract_project_from_uris(workspace_paths)
-        last_user_input = clean_user_prompt(payload.get("lastUserInput") or "")
-        transcript_path = str(payload.get("transcriptPath") or "")
+        last_user_input = clean_user_prompt(payload.get("lastUserInput") or payload.get("prompt") or "")
+        transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
         now_iso = utc_now_iso()
+
+        # Fast-path tool approval / pending tracking (no git status, no transcript read)
+        if event_name in ("PermissionRequest", "PreToolUse", "PostToolUse"):
+            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            tool_id = str(tool_call.get("id") or payload.get("tool_use_id") or "")
+            tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("tool") or "")
+            tool_args = tool_call.get("args") if tool_call else (payload.get("tool_input") or payload.get("input") or payload.get("command") or {})
+            tool_detail = _extract_tool_detail(tool_name, tool_args)
+
+            clear_pending = event_name == "PostToolUse"
+            approval_state = ""
+            if event_name == "PermissionRequest":
+                approval_state = "confirmed_need"
+                tool_name = tool_name or "Permission"
+            elif event_name == "PreToolUse":
+                is_daemon = isinstance(tool_args, dict) and bool(tool_args.get("IsDaemon"))
+                if tool_name in CONFIRM_QUESTION_TOOLS:
+                    approval_state = "confirmed_need"
+                elif not is_daemon and (
+                    tool_name in APPROVAL_SENSITIVE_TOOLS
+                    or tool_name.startswith("browser_")
+                    or tool_name.startswith("mcp__")
+                ):
+                    approval_state = "tool_pending"
+                else:
+                    # Non-approval fast tool: clear stale pending marker
+                    clear_pending = True
+
+            with self._connect() as conn:
+                existing = conn.execute(
+                    "SELECT conversation_id FROM task_triage WHERE conversation_id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO task_triage (
+                            conversation_id, triage_state, project_name, workspace_path,
+                            last_user_prompt, hook_status, hook_updated_at, transcript_path,
+                            created_at, source, pending_tool_id, pending_tool_name,
+                            pending_tool_detail, pending_tool_at, approval_state
+                        ) VALUES (?, 'needs_review', ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            conv_id,
+                            project_name,
+                            workspace_path,
+                            last_user_input[:500],
+                            now_iso,
+                            transcript_path,
+                            now_iso,
+                            source,
+                            "" if clear_pending else tool_id,
+                            "" if clear_pending else tool_name,
+                            "" if clear_pending else tool_detail,
+                            "" if clear_pending else now_iso,
+                            "" if clear_pending else approval_state,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE task_triage SET
+                            project_name = CASE WHEN ? != '' AND ? != '通用对话' THEN ? ELSE project_name END,
+                            workspace_path = CASE WHEN ? != '' THEN ? ELSE workspace_path END,
+                            hook_status = 'running',
+                            hook_updated_at = ?,
+                            pending_tool_id = ?,
+                            pending_tool_name = ?,
+                            pending_tool_detail = ?,
+                            pending_tool_at = ?,
+                            approval_state = ?
+                        WHERE conversation_id = ?
+                        """,
+                        (
+                            project_name, project_name, project_name,
+                            workspace_path, workspace_path,
+                            now_iso,
+                            "" if clear_pending else tool_id,
+                            "" if clear_pending else tool_name,
+                            "" if clear_pending else tool_detail,
+                            "" if clear_pending else now_iso,
+                            "" if clear_pending else approval_state,
+                            conv_id,
+                        ),
+                    )
+            return
 
         hook_status = ""
         termination_reason = ""
@@ -556,7 +756,7 @@ class TaskInboxStore:
         if event_name in ("SessionStart", "PreInvocation"):
             hook_status = "running"
         elif event_name == "Stop":
-            termination_reason = str(payload.get("terminationReason") or "")
+            termination_reason = str(payload.get("terminationReason") or payload.get("stop_reason") or "")
             fully_idle = payload.get("fullyIdle", True)
             if not fully_idle:
                 hook_status = "running"
@@ -567,11 +767,12 @@ class TaskInboxStore:
                 hook_status = "idle"
                 new_triage_state = "needs_review"
 
-            tail = read_transcript_tail(conv_id, transcript_path or None, max_bytes=98304)
-            if tail["last_assistant"]:
-                summary = tail["last_assistant"][:400]
-            if not last_user_input and tail["user_prompts"]:
-                last_user_input = tail["user_prompts"][-1]["text"][:400]
+            if source == "antigravity":
+                tail = read_transcript_tail(conv_id, transcript_path or None, max_bytes=98304)
+                if tail["last_assistant"]:
+                    summary = tail["last_assistant"][:400]
+                if not last_user_input and tail["user_prompts"]:
+                    last_user_input = tail["user_prompts"][-1]["text"][:400]
             if workspace_path:
                 git_dirty, _ = check_git_dirty(workspace_path, timeout_sec=0.35)
 
@@ -587,8 +788,9 @@ class TaskInboxStore:
                     INSERT INTO task_triage (
                         conversation_id, triage_state, project_name, workspace_path,
                         last_user_prompt, last_assistant_summary, last_termination_reason,
-                        git_dirty_count, hook_status, hook_updated_at, transcript_path, created_at, source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'antigravity')
+                        git_dirty_count, hook_status, hook_updated_at, transcript_path, created_at, source,
+                        pending_tool_id, pending_tool_name, pending_tool_detail, pending_tool_at, approval_state
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '')
                     """,
                     (
                         conv_id,
@@ -603,6 +805,7 @@ class TaskInboxStore:
                         now_iso,
                         transcript_path,
                         now_iso,
+                        source,
                     ),
                 )
             else:
@@ -623,7 +826,12 @@ class TaskInboxStore:
                         git_dirty_count = CASE WHEN ? >= 0 THEN ? ELSE git_dirty_count END,
                         hook_status = CASE WHEN ? != '' THEN ? ELSE hook_status END,
                         hook_updated_at = ?,
-                        transcript_path = CASE WHEN ? != '' THEN ? ELSE transcript_path END
+                        transcript_path = CASE WHEN ? != '' THEN ? ELSE transcript_path END,
+                        pending_tool_id = '',
+                        pending_tool_name = '',
+                        pending_tool_detail = '',
+                        pending_tool_at = '',
+                        approval_state = ''
                     WHERE conversation_id = ?
                     """,
                     (
@@ -883,13 +1091,15 @@ class TaskInboxStore:
             elif tri and tri.get("last_user_prompt"):
                 preview = tri["last_user_prompt"]
 
-            # Effective state machine
+            # Effective state machine (with top-priority `need` for approval/intervention)
+            agy_status_str = str(agy.get("status") or "") if agy else ""
+            agy_waiting_native = source == "antigravity" and "WAITING" in agy_status_str.upper()
+
             is_running = cid in active_reply_ids
             if not is_running and source == "antigravity" and agy:
-                if agy.get("status") == "CASCADE_RUN_STATUS_RUNNING" or bool(agy.get("not_fully_idle")):
+                if agy_status_str == "CASCADE_RUN_STATUS_RUNNING" or bool(agy.get("not_fully_idle")):
                     is_running = True
             elif not is_running and source == "workbuddy" and wb:
-                # Only treat WB 'active' as running if touched within the last 90 seconds
                 if wb.get("status") == "active" and nat_mod_dt and (now - nat_mod_dt).total_seconds() < 90:
                     is_running = True
             elif not is_running and tri and tri.get("hook_status") == "running" and hook_dt and (now - hook_dt).total_seconds() < 1800:
@@ -909,6 +1119,48 @@ class TaskInboxStore:
             elif hook_dt and rev_dt and (hook_dt - rev_dt).total_seconds() > 3 and tri and tri.get("hook_status") in ("idle", "error"):
                 has_new_output_since_review = True
 
+            # Evaluate whether this conversation currently needs user intervention (`need`)
+            need_reason = ""
+            need_tool = ""
+            need_elapsed_sec = 0
+
+            approval_state = (tri.get("approval_state") if tri else "") or ""
+            pending_tool_name = (tri.get("pending_tool_name") if tri else "") or ""
+            pending_tool_detail = (tri.get("pending_tool_detail") if tri else "") or ""
+            pending_tool_dt = parse_dt(tri.get("pending_tool_at")) if tri else None
+
+            if stored_state != "muted":
+                if agy_waiting_native:
+                    need_reason = "等待你的授权或回复"
+                elif approval_state == "confirmed_need" and pending_tool_dt and (now - pending_tool_dt).total_seconds() < 1800:
+                    need_elapsed_sec = max(0, int((now - pending_tool_dt).total_seconds()))
+                    need_tool = pending_tool_name or "授权确认"
+                    detail_suffix = f" · {pending_tool_detail}" if pending_tool_detail else ""
+                    need_reason = f"等待授权: {need_tool}{detail_suffix}"
+                elif (
+                    is_running
+                    and approval_state == "tool_pending"
+                    and pending_tool_dt is not None
+                    and (now - pending_tool_dt).total_seconds() >= PENDING_TOOL_NEED_DELAY_SEC
+                    and (now - pending_tool_dt).total_seconds() < 1800
+                ):
+                    need_elapsed_sec = int((now - pending_tool_dt).total_seconds())
+                    need_tool = pending_tool_name or "tool"
+                    detail_suffix = f" · {pending_tool_detail}" if pending_tool_detail else ""
+                    need_reason = f"待确认 ({need_elapsed_sec}s): {need_tool}{detail_suffix}"
+                elif (
+                    source == "workbuddy"
+                    and wb is not None
+                    and wb.get("status") == "active"
+                    and nat_mod_dt is not None
+                    and (now - nat_mod_dt).total_seconds() < 600
+                ):
+                    wb_dir_path = Path(wb["_wb_dir"]) if wb.get("_wb_dir") else None
+                    wb_pending = check_workbuddy_pending_tool(wb_dir_path, cid)
+                    if wb_pending:
+                        need_tool, need_elapsed_sec = wb_pending
+                        need_reason = f"WB 待确认 ({need_elapsed_sec}s): {need_tool}"
+
             wb_is_error = (
                 source == "workbuddy"
                 and wb is not None
@@ -916,13 +1168,21 @@ class TaskInboxStore:
                 and is_active_today
                 and (not rev_dt or (nat_mod_dt and nat_mod_dt > rev_dt))
             )
+            is_error_need = (
+                wb_is_error
+                or (tri and tri.get("last_termination_reason") == "ERROR" and (not rev_dt or (hook_dt and hook_dt > rev_dt)))
+                or (rjob is not None and rjob.get("status") == "error" and (not rev_dt or (parse_dt(rjob.get("finished_at")) and parse_dt(rjob.get("finished_at")) > rev_dt)))
+            )
 
-            if is_running:
-                effective_state = "running"
-            elif stored_state == "muted":
+            if stored_state == "muted":
                 effective_state = "muted"
-            elif wb_is_error or (tri and tri.get("last_termination_reason") == "ERROR" and (not rev_dt or (hook_dt and hook_dt > rev_dt))):
-                effective_state = "error"
+            elif need_reason:
+                effective_state = "need"
+            elif is_error_need:
+                effective_state = "need"
+                need_reason = "执行报错，需人工介入"
+            elif is_running:
+                effective_state = "running"
             elif stored_state is None:
                 effective_state = "needs_review" if is_active_today else "done"
             else:
@@ -934,11 +1194,11 @@ class TaskInboxStore:
             if effective_state == "muted" and not include_muted:
                 continue
 
-            # Range filter
+            # Range filter: always keep need / running / follow_up / explicitly-marked needs_review visible
             in_range = True
             if cutoff is not None:
                 in_time_window = (last_activity_dt >= cutoff) or (rev_dt is not None and rev_dt >= cutoff)
-                is_pinned_open = effective_state in ("running", "error", "follow_up") or (
+                is_pinned_open = effective_state in ("need", "running", "follow_up") or (
                     effective_state == "needs_review" and stored_state == "needs_review"
                 )
                 in_range = in_time_window or is_pinned_open
@@ -948,7 +1208,7 @@ class TaskInboxStore:
 
             time_meta = format_local_time(last_activity_dt)
             wait_minutes = 0
-            if effective_state in ("needs_review", "error") and last_activity_dt:
+            if effective_state in ("needs_review", "need") and last_activity_dt:
                 wait_minutes = max(0, int((now - last_activity_dt).total_seconds() // 60))
 
             source_label = "Codex" if source == "codex" else ("WB" if source == "workbuddy" else "AGY")
@@ -964,6 +1224,9 @@ class TaskInboxStore:
                     "project_name": project_name,
                     "workspace_path": workspace_path,
                     "effective_state": effective_state,
+                    "need_reason": need_reason,
+                    "need_tool": need_tool,
+                    "need_elapsed_sec": need_elapsed_sec,
                     "stored_state": stored_state or "",
                     "is_running": is_running,
                     "starred": bool(tri["starred"]) if tri else False,
@@ -1021,6 +1284,7 @@ class TaskInboxStore:
                     x["preview"],
                     x["project_name"],
                     x["note"],
+                    x["need_reason"],
                     x["last_user_prompt"],
                     x["source_label"],
                     x["conversation_id"],
@@ -1031,24 +1295,24 @@ class TaskInboxStore:
 
         counts = {
             "all": len(items),
+            "need": sum(1 for x in items if x["effective_state"] == "need"),
             "running": sum(1 for x in items if x["effective_state"] == "running"),
-            "error": sum(1 for x in items if x["effective_state"] == "error"),
             "needs_review": sum(1 for x in items if x["effective_state"] == "needs_review"),
             "follow_up": sum(1 for x in items if x["effective_state"] == "follow_up"),
             "done": sum(1 for x in items if x["effective_state"] == "done"),
         }
-        counts["pending_total"] = counts["needs_review"] + counts["error"]
+        counts["pending_total"] = counts["needs_review"]
 
         if state_filter and state_filter != "all":
             if state_filter == "pending":
-                filtered = [x for x in items if x["effective_state"] in ("needs_review", "error")]
+                filtered = [x for x in items if x["effective_state"] == "needs_review"]
             else:
                 filtered = [x for x in items if x["effective_state"] == state_filter]
         else:
             filtered = items
 
         state_rank = {
-            "error": 0,
+            "need": 0,
             "running": 1,
             "needs_review": 2,
             "follow_up": 3,
@@ -1172,10 +1436,14 @@ class TaskInboxStore:
                         reviewed_at = ?,
                         note = ?,
                         starred = ?,
-                        title_override = ?
+                        title_override = ?,
+                        approval_state = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE approval_state END,
+                        pending_tool_name = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE pending_tool_name END,
+                        pending_tool_detail = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE pending_tool_detail END,
+                        pending_tool_at = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE pending_tool_at END
                     WHERE conversation_id = ?
                     """,
-                    (new_state, reviewed_mod, reviewed_at, new_note, new_starred, new_title, cid),
+                    (new_state, reviewed_mod, reviewed_at, new_note, new_starred, new_title, new_state, new_state, new_state, new_state, cid),
                 )
 
             if triage_state is not None:

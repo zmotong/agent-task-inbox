@@ -102,6 +102,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     {
+                        "need": c["need"],
                         "pending": c["pending_total"],
                         "running": c["running"],
                         "follow_up": c["follow_up"],

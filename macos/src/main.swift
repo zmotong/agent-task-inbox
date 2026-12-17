@@ -31,6 +31,7 @@ func resolvePythonBin() -> String {
 // MARK: - Floating Circular FAB View (draggable + badge + click-to-toggle)
 
 class FabView: NSView {
+    var needCount: Int = 0 { didSet { needsDisplay = true } }
     var pendingCount: Int = 0 { didSet { needsDisplay = true } }
     var runningCount: Int = 0 { didSet { needsDisplay = true } }
     var isExpanded: Bool = false { didSet { needsDisplay = true } }
@@ -119,15 +120,21 @@ class FabView: NSView {
         let cy = (bounds.height - circleSize) / 2.0
         let circleRect = CGRect(x: cx, y: cy, width: circleSize, height: circleSize)
 
-        // Running green halo ring
-        if runningCount > 0 {
+        // Outer halo ring: bright amber/orange when intervention is needed, green when running
+        let hasNeed = needCount > 0
+        if hasNeed {
+            let ringRect = circleRect.insetBy(dx: -3.6, dy: -3.6)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.98, green: 0.55, blue: 0.12, alpha: 0.95).cgColor)
+            ctx.setLineWidth(3.0)
+            ctx.strokeEllipse(in: ringRect)
+        } else if runningCount > 0 {
             let ringRect = circleRect.insetBy(dx: -3.2, dy: -3.2)
             ctx.setStrokeColor(NSColor.systemGreen.withAlphaComponent(0.88).cgColor)
             ctx.setLineWidth(2.6)
             ctx.strokeEllipse(in: ringRect)
         }
 
-        // Main button fill with soft shadow
+        // Main button fill: orange when need > 0, blue when no intervention needed
         ctx.saveGState()
         ctx.setShadow(
             offset: CGSize(width: 0, height: -2),
@@ -135,12 +142,22 @@ class FabView: NSView {
             color: NSColor.black.withAlphaComponent(0.32).cgColor
         )
         let baseColor: NSColor
-        if isExpanded {
-            baseColor = NSColor(calibratedRed: 0.11, green: 0.33, blue: 0.85, alpha: 0.98)
-        } else if isHovered {
-            baseColor = NSColor(calibratedRed: 0.18, green: 0.44, blue: 0.96, alpha: 0.98)
+        if hasNeed {
+            if isExpanded {
+                baseColor = NSColor(calibratedRed: 0.88, green: 0.36, blue: 0.04, alpha: 0.98)
+            } else if isHovered {
+                baseColor = NSColor(calibratedRed: 0.98, green: 0.50, blue: 0.10, alpha: 0.98)
+            } else {
+                baseColor = NSColor(calibratedRed: 0.95, green: 0.44, blue: 0.06, alpha: 0.96)
+            }
         } else {
-            baseColor = NSColor(calibratedRed: 0.14, green: 0.39, blue: 0.92, alpha: 0.94)
+            if isExpanded {
+                baseColor = NSColor(calibratedRed: 0.11, green: 0.33, blue: 0.85, alpha: 0.98)
+            } else if isHovered {
+                baseColor = NSColor(calibratedRed: 0.18, green: 0.44, blue: 0.96, alpha: 0.98)
+            } else {
+                baseColor = NSColor(calibratedRed: 0.14, green: 0.39, blue: 0.92, alpha: 0.94)
+            }
         }
         ctx.setFillColor(baseColor.cgColor)
         ctx.fillEllipse(in: circleRect)
@@ -198,9 +215,10 @@ class FabView: NSView {
         }
         ctx.restoreGState()
 
-        // Pending red badge at top-right
-        if pendingCount > 0 {
-            let text = pendingCount > 99 ? "99+" : "\(pendingCount)"
+        // Top-right badge: prioritize needCount when > 0, else pendingCount
+        let badgeNum = hasNeed ? needCount : pendingCount
+        if badgeNum > 0 {
+            let text = badgeNum > 99 ? "99+" : "\(badgeNum)"
             let badgeH: CGFloat = 18
             let badgeW: CGFloat = max(18, CGFloat(text.count) * 7.5 + 8)
             let badgeRect = CGRect(
@@ -215,7 +233,7 @@ class FabView: NSView {
                 cornerHeight: badgeH / 2,
                 transform: nil
             )
-            ctx.setFillColor(NSColor.systemRed.cgColor)
+            ctx.setFillColor((hasNeed ? NSColor(calibratedRed: 0.85, green: 0.15, blue: 0.10, alpha: 1.0) : NSColor.systemRed).cgColor)
             ctx.addPath(badgePath)
             ctx.fillPath()
             ctx.setStrokeColor(NSColor.white.cgColor)
@@ -578,10 +596,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMe
         URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
             guard let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let need = json["need"] as? Int ?? 0
             let pending = json["pending"] as? Int ?? 0
             let running = json["running"] as? Int ?? 0
             var title = "📥"
-            if running > 0 && pending > 0 {
+            if need > 0 && pending > 0 {
+                title = "🔐\(need) 📥\(pending)"
+            } else if need > 0 {
+                title = "🔐\(need)"
+            } else if running > 0 && pending > 0 {
                 title = "⚡\(running) 📥\(pending)"
             } else if running > 0 {
                 title = "⚡\(running)"
@@ -592,6 +615,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMe
             }
             DispatchQueue.main.async {
                 self?.statusItem.button?.title = title
+                self?.fabView.needCount = need
                 self?.fabView.pendingCount = pending
                 self?.fabView.runningCount = running
             }

@@ -60,12 +60,12 @@ def format_markdown_brief(data: dict[str, Any]) -> str:
     items = data["items"]
     lines = [
         f"## Task Inbox ({data['range']} · AGY {src_counts.get('antigravity', 0)} / Codex {src_counts.get('codex', 0)} / WB {src_counts.get('workbuddy', 0)})",
-        f"- **待看**: {counts['pending_total']}  |  **执行中**: {counts['running']}  |  **需跟进**: {counts['follow_up']}  |  **已完结**: {counts['done']}",
+        f"- **🔐 need**: {counts.get('need', 0)}  |  **待看**: {counts['pending_total']}  |  **执行中**: {counts['running']}  |  **需跟进**: {counts['follow_up']}  |  **已完结**: {counts['done']}",
         "",
     ]
 
     groups = [
-        ("error", "⚠️ 需介入（报错）"),
+        ("need", "🔐 need（等待授权 / 需介入）"),
         ("running", "⚡ 执行中"),
         ("needs_review", "🔴 待看"),
         ("follow_up", "📌 已看 · 需跟进"),
@@ -79,6 +79,7 @@ def format_markdown_brief(data: dict[str, Any]) -> str:
         for x in grp[:25]:
             star = "★ " if x["starred"] else ""
             dirty = f" · `{x['git_dirty_count']}改动`" if x["git_dirty_count"] > 0 else ""
+            need_txt = f" · **🔐 {x['need_reason']}**" if x.get("need_reason") else ""
             note = f" — _{x['note']}_" if x["note"] else ""
             tag = f"[{x['source_label']}]"
             if x["source"] == "antigravity":
@@ -87,7 +88,7 @@ def format_markdown_brief(data: dict[str, Any]) -> str:
                 label = f"{tag} **{x['project_name']} · {x['title']}** (`{x['conversation_id']}`)"
             else:
                 label = f"{tag} **{x['project_name']} · {x['title']}**"
-            lines.append(f"- {star}{label} ({x['last_activity_display']}{dirty}){note}")
+            lines.append(f"- {star}{label} ({x['last_activity_display']}{dirty}){need_txt}{note}")
         lines.append("")
 
     if len(items) == 0:

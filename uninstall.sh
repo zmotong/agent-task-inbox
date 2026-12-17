@@ -36,6 +36,27 @@ if [[ -L "$HOME/.codex/skills/inbox" ]]; then
   echo "[task-inbox] Removed Codex /inbox skill symlink"
 fi
 
+if [[ -f "$HOME/.codex/hooks.json" ]]; then
+  python3 - "$HOME/.codex/hooks.json" <<'PY' || true
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+doc = json.loads(p.read_text(encoding="utf-8"))
+hooks = doc.get("hooks") if isinstance(doc, dict) else None
+if isinstance(hooks, dict):
+    for ev in list(hooks.keys()):
+        if isinstance(hooks[ev], list):
+            hooks[ev] = [
+                e for e in hooks[ev]
+                if not (isinstance(e, dict) and any("task-inbox/server/hook_handler.py" in str(h.get("command", "")) for h in (e.get("hooks") or []) if isinstance(h, dict)))
+            ]
+            if not hooks[ev]:
+                del hooks[ev]
+    p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  echo "[task-inbox] Cleaned task-inbox hooks from ~/.codex/hooks.json"
+fi
+
 if [[ -f "$HOME/.codex/config.toml" ]] && grep -q "\[mcp_servers\.task_inbox\]" "$HOME/.codex/config.toml"; then
   python3 - "$HOME/.codex/config.toml" <<'PY' || true
 import re, sys

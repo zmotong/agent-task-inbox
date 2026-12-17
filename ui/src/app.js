@@ -129,7 +129,11 @@ async function fetchTasks(silent = false) {
 
       // Update macOS float window title badge if running standalone
       if (isStandaloneHttp && parsed.counts) {
-        document.title = `Task Inbox (${parsed.counts.pending_total})`;
+        const n = parsed.counts.need || 0;
+        document.title =
+          n > 0
+            ? `🔐 need(${n}) · Task Inbox`
+            : `Task Inbox (${parsed.counts.pending_total})`;
       }
 
       // If an expanded Codex thread just finished running, reload its detail automatically
@@ -239,10 +243,11 @@ function renderCard(item) {
   const loadingDetail = state.loadingDetail[item.conversation_id];
   const isCodex = item.source === 'codex';
   const isWb = item.source === 'workbuddy';
+  const isNeed = item.effective_state === 'need';
 
   const badges = [];
-  if (item.effective_state === 'error') {
-    badges.push('<span class="badge badge-error">报错</span>');
+  if (isNeed) {
+    badges.push('<span class="badge badge-error" style="background:var(--need-bg);color:var(--need)">🔐 need</span>');
   }
   if (item.git_dirty_count > 0) {
     badges.push(`<span class="badge badge-dirty">${item.git_dirty_count}改动</span>`);
@@ -256,6 +261,17 @@ function renderCard(item) {
   }
 
   const actions = [];
+  if (isNeed) {
+    if (!isCodex && !isWb && state.canMessage) {
+      actions.push(
+        `<button class="act-btn need-btn" data-action="jump-msg" data-id="${escapeHtml(item.conversation_id)}">🔐 立即去处理</button>`,
+      );
+    } else {
+      actions.push(
+        `<button class="act-btn need-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">🔐 去 ${escapeHtml(item.source_label)} 授权</button>`,
+      );
+    }
+  }
   if (item.effective_state !== 'done' && item.effective_state !== 'running') {
     actions.push(
       `<button class="act-btn done-btn" data-action="set-state" data-state="done" data-id="${escapeHtml(item.conversation_id)}">✓ 完结</button>`,
@@ -275,18 +291,24 @@ function renderCard(item) {
     actions.push(
       `<button class="act-btn codex-btn" data-action="focus-codex-reply" data-id="${escapeHtml(item.conversation_id)}">💬 原地续聊</button>`,
     );
-    actions.push(
-      `<button class="act-btn jump-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 Codex</button>`,
-    );
+    if (!isNeed) {
+      actions.push(
+        `<button class="act-btn jump-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 Codex</button>`,
+      );
+    }
   } else if (isWb) {
-    actions.push(
-      `<button class="act-btn wb-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 WB</button>`,
-    );
+    if (!isNeed) {
+      actions.push(
+        `<button class="act-btn wb-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 WB</button>`,
+      );
+    }
   } else if (state.canMessage) {
-    actions.push(
-      `<button class="act-btn jump-btn" data-action="jump-msg" data-id="${escapeHtml(item.conversation_id)}">↗ 直跳原对话</button>`,
-    );
-  } else {
+    if (!isNeed) {
+      actions.push(
+        `<button class="act-btn jump-btn" data-action="jump-msg" data-id="${escapeHtml(item.conversation_id)}">↗ 直跳原对话</button>`,
+      );
+    }
+  } else if (!isNeed) {
     actions.push(
       `<button class="act-btn jump-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 AGY</button>`,
     );
@@ -296,6 +318,11 @@ function renderCard(item) {
       `<button class="act-btn" data-action="open-project" data-id="${escapeHtml(item.conversation_id)}" title="${escapeHtml(item.workspace_path)}">📁 项目</button>`,
     );
   }
+
+  const needBanner =
+    isNeed && item.need_reason
+      ? `<div class="need-banner">🔐 ${escapeHtml(item.need_reason)}</div>`
+      : '';
 
   let replyBanner = '';
   if (item.reply_job?.status === 'running') {
@@ -416,6 +443,7 @@ function renderCard(item) {
             <span class="proj-pill" title="${escapeHtml(item.workspace_path || item.project_name)}">${escapeHtml(item.project_name)}</span>
             <span class="card-title">${escapeHtml(item.title)}</span>
           </div>
+          ${needBanner}
           ${item.preview ? `<div class="card-preview">${escapeHtml(item.preview)}</div>` : ''}
           ${item.note ? `<div class="note-banner">📌 ${escapeHtml(item.note)}</div>` : ''}
           ${replyBanner}
@@ -463,10 +491,9 @@ function render() {
 
   const { counts, projects, items, source_counts = {} } = state.data;
 
+  const needItems = items.filter((x) => x.effective_state === 'need');
   const runningItems = items.filter((x) => x.effective_state === 'running');
-  const pendingItems = items.filter(
-    (x) => x.effective_state === 'error' || x.effective_state === 'needs_review',
-  );
+  const pendingItems = items.filter((x) => x.effective_state === 'needs_review');
   const followUpItems = items.filter((x) => x.effective_state === 'follow_up');
   const doneItems = items.filter((x) => x.effective_state === 'done');
 
@@ -488,7 +515,7 @@ function render() {
   ].join('');
 
   const sendAllBtn =
-    state.canMessage && pendingItems.length + followUpItems.length > 0
+    state.canMessage && needItems.length + pendingItems.length + followUpItems.length > 0
       ? `<button class="icon-btn primary" data-action="send-pending-list">↗ 待办直跳</button>`
       : '';
 
@@ -496,6 +523,7 @@ function render() {
     items.length === 0
       ? `<div class="empty-state">当前筛选下没有任务 🎉</div>`
       : [
+          renderGroup('need', '🔐 need（等待授权 / 需介入）', 'dot-need', needItems),
           renderGroup('running', '执行中', 'dot-running', runningItems),
           renderGroup('pending', '待看 / 需验收', 'dot-danger', pendingItems, bulkBtn),
           renderGroup('follow_up', '已看 · 需跟进', 'dot-warn', followUpItems),
@@ -506,6 +534,8 @@ function render() {
             doneItems,
           ),
         ].join('');
+
+  const needCount = counts.need ?? 0;
 
   root.innerHTML = `
     <div class="app">
@@ -522,6 +552,10 @@ function render() {
       </header>
 
       <div class="kpi-strip">
+        <button class="kpi-card tone-need ${needCount > 0 ? 'tone-need-alert' : ''} ${state.stateFilter === 'need' ? 'active' : ''}" data-action="filter-state" data-filter="need">
+          <span class="kpi-label"><span class="dot dot-need"></span>need</span>
+          <span class="kpi-value">${needCount}</span>
+        </button>
         <button class="kpi-card tone-danger ${state.stateFilter === 'pending' ? 'active' : ''}" data-action="filter-state" data-filter="pending">
           <span class="kpi-label"><span class="dot dot-danger"></span>待看</span>
           <span class="kpi-value">${counts.pending_total}</span>
@@ -817,9 +851,9 @@ function bindEvents() {
 
     if (action === 'send-pending-list') {
       const list = (state.data?.items || []).filter((x) =>
-        ['error', 'needs_review', 'follow_up'].includes(x.effective_state),
+        ['need', 'needs_review', 'follow_up'].includes(x.effective_state),
       );
-      await sendJumpMessage(list, '以下是我当前的待看 / 需跟进任务，帮我原样输出这份可点击清单方便跳转：');
+      await sendJumpMessage(list, '以下是我当前的 need / 待看 / 需跟进任务，帮我原样输出这份可点击清单方便跳转：');
       return;
     }
 
@@ -831,7 +865,7 @@ function bindEvents() {
       }
       state.confirmBulkDone = false;
       const pendingIds = (state.data?.items || [])
-        .filter((x) => x.effective_state === 'needs_review' || x.effective_state === 'error')
+        .filter((x) => x.effective_state === 'needs_review')
         .map((x) => x.conversation_id);
       if (!pendingIds.length) return;
       try {
