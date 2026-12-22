@@ -23,6 +23,32 @@ $TaskName = "AgentTaskInboxNode"
 function Write-Info($msg) { Write-Host "[task-inbox] $msg" -ForegroundColor Cyan }
 function Write-Warn($msg) { Write-Host "[task-inbox] $msg" -ForegroundColor Yellow }
 
+# PowerShell 5.1 turns any stderr output from native executables into terminating errors when
+# $ErrorActionPreference = "Stop". Always run probes/CLI tools with temporary Continue.
+function Test-NativeOk([string]$Exe, [string[]]$ArgList) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgList *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Run-Native([string]$Exe, [string[]]$ArgList) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgList
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 # 1. Resolve source directory (local checkout or download zip/git)
 $TmpDir = $null
 try {
@@ -35,7 +61,8 @@ try {
         New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
         if (Get-Command git -ErrorAction SilentlyContinue) {
             Write-Info "Cloning https://github.com/$RepoOwner/$RepoName.git ($RepoRef)..."
-            git clone --depth 1 --branch $RepoRef "https://github.com/$RepoOwner/$RepoName.git" $TmpDir | Out-Null
+            $rc = Run-Native "git" @("clone", "--depth", "1", "--branch", $RepoRef, "https://github.com/$RepoOwner/$RepoName.git", $TmpDir)
+            if ($rc -ne 0) { throw "git clone failed with exit code $rc" }
             $SrcDir = $TmpDir
         } else {
             $ZipPath = Join-Path $TmpDir "repo.zip"
@@ -87,12 +114,9 @@ try {
             }
         }
         foreach ($cand in $candidates) {
-            try {
-                & $cand.cmd @($cand.args + @("-c", "import sys; assert sys.version_info >= (3, 10)")) 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    return $cand
-                }
-            } catch {}
+            if (Test-NativeOk $cand.cmd @($cand.args + @("-c", "import sys; assert sys.version_info >= (3, 10)"))) {
+                return $cand
+            }
         }
         return $null
     }
@@ -146,12 +170,24 @@ try {
     $VenvPyw = Join-Path $VenvDir "Scripts\pythonw.exe"
     if (-not (Test-Path $VenvPy)) {
         Write-Info "Creating isolated Python virtual environment (.venv)..."
-        & $PyCmd @($PyArgsPrefix + @("-m", "venv", $VenvDir))
+        $rc = Run-Native $PyCmd @($PyArgsPrefix + @("-m", "venv", $VenvDir))
+        if ($rc -ne 0) { throw "Failed to create .venv (exit $rc)" }
     }
-    & $VenvPy -c "import mcp" 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Test-NativeOk $VenvPy @("-c", "import mcp"))) {
         Write-Info "Installing Python dependencies (mcp)..."
-        & $VenvPy -m pip install --quiet -r (Join-Path $InstallDir "requirements.txt")
+        $ReqPath = Join-Path $InstallDir "requirements.txt"
+        $Installed = $false
+        if (Get-Command uv -ErrorAction SilentlyContinue) {
+            $rc = Run-Native "uv" @("pip", "install", "--python", $VenvPy, "-r", $ReqPath)
+            if ($rc -eq 0) { $Installed = $true }
+        }
+        if (-not $Installed) {
+            if (-not (Test-NativeOk $VenvPy @("-m", "pip", "--version"))) {
+                Run-Native $VenvPy @("-m", "ensurepip", "--upgrade") | Out-Null
+            }
+            $rc = Run-Native $VenvPy @("-m", "pip", "install", "--quiet", "-r", $ReqPath)
+            if ($rc -ne 0) { throw "Failed to install mcp dependency (exit $rc)" }
+        }
     }
     $RunnerPy = if (Test-Path $VenvPyw) { $VenvPyw } else { $VenvPy }
 
@@ -186,9 +222,16 @@ try {
     # 6. Detect Tailscale IPv4 address
     $TailscaleIp = ""
     if (Get-Command tailscale -ErrorAction SilentlyContinue) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
-            $TailscaleIp = (tailscale ip -4 2>$null | Select-Object -First 1).Trim()
-        } catch {}
+            $tsOut = & tailscale ip -4 2>$null
+            if ($LASTEXITCODE -eq 0 -and $tsOut) {
+                $TailscaleIp = ($tsOut | Select-Object -First 1).Trim()
+            }
+        } catch {} finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
     if (-not $TailscaleIp) {
         $TsNic = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
