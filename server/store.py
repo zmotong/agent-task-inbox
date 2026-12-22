@@ -710,6 +710,97 @@ class TaskInboxStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_task_events_created ON task_events(created_at);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_reply_jobs_conv ON reply_jobs(conversation_id);")
 
+    def _is_agy_subagent_or_killed(self, conv_id: str) -> bool:
+        if not SUMMARIES_DB_PATH.is_file():
+            return False
+        try:
+            uri = f"file:{SUMMARIES_DB_PATH.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+            row = conn.execute(
+                """
+                SELECT nesting_depth, parent_conversation_id, killed
+                FROM conversation_summaries
+                WHERE conversation_id = ?
+                """,
+                (conv_id,),
+            ).fetchone()
+            if row:
+                depth, parent_id, killed = row[0], row[1], row[2]
+                if (depth and int(depth) > 0) or (parent_id and str(parent_id).strip()) or bool(killed):
+                    conn.close()
+                    return True
+            par = conn.execute(
+                "SELECT 1 FROM conversation_parents WHERE conversation_id = ? LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            conn.close()
+            return par is not None
+        except Exception:
+            return False
+
+    def _read_agy_excluded_ids(self) -> set[str]:
+        """Return all Antigravity subagent / child / killed conversation IDs so they never leak from task_triage."""
+        if not SUMMARIES_DB_PATH.is_file():
+            return set()
+        excluded: set[str] = set()
+        try:
+            uri = f"file:{SUMMARIES_DB_PATH.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            for (cid,) in conn.execute(
+                """
+                SELECT conversation_id FROM conversation_summaries
+                WHERE nesting_depth > 0
+                   OR (parent_conversation_id IS NOT NULL AND parent_conversation_id != '')
+                   OR killed = 1
+                """
+            ).fetchall():
+                excluded.add(str(cid))
+            try:
+                for (cid,) in conn.execute("SELECT conversation_id FROM conversation_parents").fetchall():
+                    excluded.add(str(cid))
+            except Exception:
+                pass
+            conn.close()
+        except Exception:
+            return excluded
+        return excluded
+
+    def _read_codex_excluded_ids(self) -> set[str]:
+        """Return archived or attached sub-thread IDs from Codex DB."""
+        if not CODEX_STATE_DB_PATH.is_file():
+            return set()
+        excluded: set[str] = set()
+        try:
+            uri = f"file:{CODEX_STATE_DB_PATH.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            for (cid,) in conn.execute(
+                """
+                SELECT id FROM threads
+                WHERE archived = 1
+                   OR (attached_thread_parent_id IS NOT NULL AND attached_thread_parent_id != '')
+                """
+            ).fetchall():
+                excluded.add(str(cid))
+            conn.close()
+        except Exception:
+            return excluded
+        return excluded
+
+    def purge_subagent_rows(self) -> int:
+        """Delete stale subagent/killed rows previously written into task_triage by hooks."""
+        excluded = self._read_agy_excluded_ids() | self._read_codex_excluded_ids()
+        if not excluded:
+            return 0
+        removed = 0
+        with self._connect() as conn:
+            existing_ids = [str(r[0]) for r in conn.execute("SELECT conversation_id FROM task_triage").fetchall()]
+            to_delete = [cid for cid in existing_ids if cid in excluded]
+            for cid in to_delete:
+                conn.execute("DELETE FROM task_triage WHERE conversation_id = ?", (cid,))
+                conn.execute("DELETE FROM task_events WHERE conversation_id = ?", (cid,))
+                removed += 1
+        return removed
+
     def record_hook_event(self, payload: dict[str, Any]) -> None:
         # Support both Antigravity (camelCase) and Codex (snake_case) hook payloads
         is_codex_hook = ("session_id" in payload or "thread_id" in payload or "hook_event_name" in payload) and "conversationId" not in payload
@@ -723,6 +814,14 @@ class TaskInboxStore:
         ).strip()
         if not conv_id:
             return
+
+        # Never create standalone inbox cards for Antigravity subagents / swarm workers
+        if not is_codex_hook:
+            root_conv_id = str(payload.get("rootConversationId") or "").strip()
+            if root_conv_id and root_conv_id != conv_id:
+                return
+            if self._is_agy_subagent_or_killed(conv_id):
+                return
 
         event_name = str(
             payload.get("hookEventName")
@@ -1079,6 +1178,7 @@ class TaskInboxStore:
         wb_map = self._read_workbuddy_sessions(limit=180)
         triage_map = self._load_triage_map()
         reply_jobs_map = self._load_latest_reply_jobs()
+        excluded_ids = self._read_agy_excluded_ids() | self._read_codex_excluded_ids()
 
         today_start = local_today_start_utc()
         now = utc_now()
@@ -1093,7 +1193,7 @@ class TaskInboxStore:
             range_filter = "today"
             cutoff = today_start
 
-        all_ids = set(agy_map.keys()) | set(codex_map.keys()) | set(wb_map.keys()) | set(triage_map.keys())
+        all_ids = (set(agy_map.keys()) | set(codex_map.keys()) | set(wb_map.keys()) | set(triage_map.keys())) - excluded_ids
         raw_items: list[dict[str, Any]] = []
 
         with _ACTIVE_JOBS_LOCK:
