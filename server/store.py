@@ -765,8 +765,47 @@ class TaskInboxStore:
             return excluded
         return excluded
 
+    def _is_codex_internal_thread(self, thread_id: str) -> bool:
+        if not CODEX_STATE_DB_PATH.is_file():
+            return False
+        try:
+            uri = f"file:{CODEX_STATE_DB_PATH.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+            row = conn.execute(
+                """
+                SELECT archived, attached_thread_parent_id, source, thread_source
+                FROM threads
+                WHERE id = ?
+                """,
+                (thread_id,),
+            ).fetchone()
+            if row:
+                archived, parent_id, src, tsrc = row[0], row[1], str(row[2] or ""), str(row[3] or "")
+                if (
+                    bool(archived)
+                    or bool(str(parent_id or "").strip())
+                    or src.startswith('{"subagent"')
+                    or (tsrc and tsrc != "user")
+                ):
+                    conn.close()
+                    return True
+            try:
+                edge = conn.execute(
+                    "SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ? LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                if edge is not None:
+                    conn.close()
+                    return True
+            except Exception:
+                pass
+            conn.close()
+            return False
+        except Exception:
+            return False
+
     def _read_codex_excluded_ids(self) -> set[str]:
-        """Return archived or attached sub-thread IDs from Codex DB."""
+        """Return archived, guardian review, subagent, or spawned child thread IDs from Codex DB."""
         if not CODEX_STATE_DB_PATH.is_file():
             return set()
         excluded: set[str] = set()
@@ -778,9 +817,16 @@ class TaskInboxStore:
                 SELECT id FROM threads
                 WHERE archived = 1
                    OR (attached_thread_parent_id IS NOT NULL AND attached_thread_parent_id != '')
+                   OR (source IS NOT NULL AND source LIKE '{"subagent"%')
+                   OR (thread_source IS NOT NULL AND thread_source != '' AND thread_source != 'user')
                 """
             ).fetchall():
                 excluded.add(str(cid))
+            try:
+                for (cid,) in conn.execute("SELECT child_thread_id FROM thread_spawn_edges").fetchall():
+                    excluded.add(str(cid))
+            except Exception:
+                pass
             conn.close()
         except Exception:
             return excluded
@@ -815,12 +861,15 @@ class TaskInboxStore:
         if not conv_id:
             return
 
-        # Never create standalone inbox cards for Antigravity subagents / swarm workers
+        # Never create standalone inbox cards for internal subagents / guardian reviews
         if not is_codex_hook:
             root_conv_id = str(payload.get("rootConversationId") or "").strip()
             if root_conv_id and root_conv_id != conv_id:
                 return
             if self._is_agy_subagent_or_killed(conv_id):
+                return
+        else:
+            if self._is_codex_internal_thread(conv_id):
                 return
 
         event_name = str(
@@ -1083,6 +1132,9 @@ class TaskInboxStore:
                 FROM threads
                 WHERE (archived = 0 OR archived IS NULL)
                   AND (attached_thread_parent_id IS NULL OR attached_thread_parent_id = '')
+                  AND (source IS NULL OR source NOT LIKE '{"subagent"%')
+                  AND (thread_source IS NULL OR thread_source = '' OR thread_source = 'user')
+                  AND id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)
                 ORDER BY COALESCE(NULLIF(updated_at_ms, 0), updated_at * 1000) DESC
                 LIMIT ?
                 """,
