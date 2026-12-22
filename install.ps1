@@ -9,6 +9,7 @@
 #>
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $RepoOwner = "zmotong"
 $RepoName = "agent-task-inbox"
@@ -66,11 +67,16 @@ try {
         $globDirs = @(
             (Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*"),
             "C:\Python3*",
+            "D:\Python3*",
             (Join-Path $env:ProgramFiles "Python3*"),
             (Join-Path $env:USERPROFILE "anaconda3"),
             (Join-Path $env:USERPROFILE "miniconda3"),
             "C:\ProgramData\anaconda3",
-            "C:\ProgramData\miniconda3"
+            "C:\ProgramData\miniconda3",
+            "D:\anaconda3",
+            "D:\miniconda3",
+            (Join-Path $env:APPDATA "uv\python\cpython-3.1*"),
+            (Join-Path $env:LOCALAPPDATA "uv\python\cpython-3.1*")
         )
         foreach ($pattern in $globDirs) {
             foreach ($dir in (Get-Item -Path $pattern -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
@@ -96,6 +102,18 @@ try {
         if (Get-Command winget -ErrorAction SilentlyContinue) {
             Write-Warn "Python 3.10+ not found. Auto-installing Python 3.12 via winget..."
             winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+            $PyInfo = Find-Python310
+        } else {
+            Write-Warn "Python 3.10+ and winget not found. Downloading official Python 3.12.8 installer (silent)..."
+            $PyInstaller = Join-Path ([System.IO.Path]::GetTempPath()) "python-3.12.8-amd64.exe"
+            Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $PyInstaller -UseBasicParsing
+            Write-Info "Installing Python 3.12.8 silently (takes ~20-40s)..."
+            $p = Start-Process -FilePath $PyInstaller -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0" -Wait -PassThru
+            Remove-Item -Path $PyInstaller -Force -ErrorAction SilentlyContinue
+            if ($p.ExitCode -ne 0) {
+                Write-Warn "Python installer exited with code $($p.ExitCode)"
+            }
             $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
             $PyInfo = Find-Python310
         }
