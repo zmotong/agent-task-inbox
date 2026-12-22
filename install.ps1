@@ -47,28 +47,64 @@ try {
         }
     }
 
-    # 2. Locate Python 3.10+
-    $PyCmd = $null
-    $PyArgsPrefix = @()
-    foreach ($cand in @(
-        @{ cmd = "python"; args = @() },
-        @{ cmd = "py"; args = @("-3") },
-        @{ cmd = "python3"; args = @() }
-    )) {
-        if (Get-Command $cand.cmd -ErrorAction SilentlyContinue) {
+    # 2. Locate Python 3.10+ (skip Windows Store stub, scan common install dirs & Conda, auto-install via winget if missing)
+    function Find-Python310 {
+        $candidates = @()
+        if ($env:TASK_INBOX_PYTHON) {
+            $candidates += @{ cmd = $env:TASK_INBOX_PYTHON; args = @() }
+        }
+        foreach ($name in @("python", "python3")) {
+            $g = Get-Command $name -ErrorAction SilentlyContinue
+            if ($g -and $g.Source -and ($g.Source -notlike "*\WindowsApps\*")) {
+                $candidates += @{ cmd = $g.Source; args = @() }
+            }
+        }
+        if (Get-Command "py" -ErrorAction SilentlyContinue) {
+            $candidates += @{ cmd = "py"; args = @("-3") }
+        }
+        # Scan common Windows Python & Conda installation paths even if not on PATH
+        $globDirs = @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*"),
+            "C:\Python3*",
+            (Join-Path $env:ProgramFiles "Python3*"),
+            (Join-Path $env:USERPROFILE "anaconda3"),
+            (Join-Path $env:USERPROFILE "miniconda3"),
+            "C:\ProgramData\anaconda3",
+            "C:\ProgramData\miniconda3"
+        )
+        foreach ($pattern in $globDirs) {
+            foreach ($dir in (Get-Item -Path $pattern -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                $exe = Join-Path $dir.FullName "python.exe"
+                if (Test-Path $exe) {
+                    $candidates += @{ cmd = $exe; args = @() }
+                }
+            }
+        }
+        foreach ($cand in $candidates) {
             try {
                 & $cand.cmd @($cand.args + @("-c", "import sys; assert sys.version_info >= (3, 10)")) 2>$null
                 if ($LASTEXITCODE -eq 0) {
-                    $PyCmd = $cand.cmd
-                    $PyArgsPrefix = $cand.args
-                    break
+                    return $cand
                 }
             } catch {}
         }
+        return $null
     }
-    if (-not $PyCmd) {
-        throw "Python 3.10+ not found. Install via 'winget install Python.Python.3.12' and re-run."
+
+    $PyInfo = Find-Python310
+    if (-not $PyInfo) {
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Warn "Python 3.10+ not found. Auto-installing Python 3.12 via winget..."
+            winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+            $PyInfo = Find-Python310
+        }
     }
+    if (-not $PyInfo) {
+        throw "Python 3.10+ not found. Please install Python 3.12 (https://www.python.org/downloads/) or run 'winget install -e --id Python.Python.3.12', open a new PowerShell, and re-run."
+    }
+    $PyCmd = $PyInfo.cmd
+    $PyArgsPrefix = $PyInfo.args
     $PyVer = & $PyCmd @($PyArgsPrefix + @("--version"))
     Write-Info "Using Python: $PyCmd ($PyVer)"
 
