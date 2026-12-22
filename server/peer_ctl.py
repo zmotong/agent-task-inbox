@@ -28,9 +28,10 @@ def probe_peer(url: str, token: str) -> tuple[bool, str, int]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{base}/api/health", headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with opener.open(req, timeout=3.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             ms = int((time.perf_counter() - t0) * 1000)
             return True, f"{data.get('node_name', '?')} ({data.get('platform', '?')} v{data.get('version', '?')})", ms

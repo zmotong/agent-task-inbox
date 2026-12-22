@@ -56,8 +56,9 @@ CONFIRM_QUESTION_TOOLS = {
 }
 
 PENDING_TOOL_NEED_DELAY_SEC = int(os.environ.get("TASK_INBOX_NEED_DELAY_SEC", "12"))
-PEER_TIMEOUT_SEC = float(os.environ.get("TASK_INBOX_PEER_TIMEOUT", "1.4"))
+PEER_TIMEOUT_SEC = float(os.environ.get("TASK_INBOX_PEER_TIMEOUT", "2.5"))
 LOCAL_NODE_ID = "local"
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def get_nodes_config_path(data_dir: str | None = None) -> Path:
@@ -95,7 +96,7 @@ def call_peer_api(peer: dict[str, Any], name: str, arguments: dict[str, Any], ti
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{base_url}/api/tool", data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
