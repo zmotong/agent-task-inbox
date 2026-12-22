@@ -70,7 +70,7 @@ def load_nodes_config(data_dir: str | None = None) -> dict[str, Any]:
     if not cfg_path.is_file():
         return {"self_name": default_self, "auth_token": "", "peers": []}
     try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return {"self_name": default_self, "auth_token": "", "peers": []}
         peers = raw.get("peers") if isinstance(raw.get("peers"), list) else []

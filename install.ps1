@@ -20,6 +20,11 @@ $InstallDir = if ($env:TASK_INBOX_INSTALL_DIR) { $env:TASK_INBOX_INSTALL_DIR } e
 $DataDir = if ($env:TASK_INBOX_DATA_DIR) { $env:TASK_INBOX_DATA_DIR } else { Join-Path $env:USERPROFILE ".gemini\antigravity\plugin_data\task-inbox" }
 $TaskName = "AgentTaskInboxNode"
 
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
 function Write-Info($msg) { Write-Host "[task-inbox] $msg" -ForegroundColor Cyan }
 function Write-Warn($msg) { Write-Host "[task-inbox] $msg" -ForegroundColor Yellow }
 
@@ -203,7 +208,7 @@ try {
             }
         }
     }
-    $McpCfg | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $InstallDir "mcp_config.json") -Encoding UTF8
+    Write-Utf8NoBom (Join-Path $InstallDir "mcp_config.json") ($McpCfg | ConvertTo-Json -Depth 5)
 
     $HookScript = Join-Path $InstallDir "server\hook_handler.py"
     $HookCmd = "`"$VenvPy`" `"$HookScript`""
@@ -216,7 +221,7 @@ try {
             Stop = @(@{ type = "command"; command = $HookCmd; timeout = 5 })
         }
     }
-    $HooksCfg | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $InstallDir "hooks.json") -Encoding UTF8
+    Write-Utf8NoBom (Join-Path $InstallDir "hooks.json") ($HooksCfg | ConvertTo-Json -Depth 6)
     Write-Info "Generated Windows mcp_config.json and hooks.json"
 
     # 6. Detect Tailscale IPv4 address
@@ -267,16 +272,17 @@ try {
         auth_token = $Token
         peers = $ExistingPeers
     }
-    $NodesObj | ConvertTo-Json -Depth 5 | Set-Content -Path $NodesPath -Encoding UTF8
+    Write-Utf8NoBom $NodesPath ($NodesObj | ConvertTo-Json -Depth 5)
 
     # 8. Create silent launcher script & Windows Scheduled Task (runs at logon, no admin required)
     $LauncherCmd = Join-Path $InstallDir "start-node.cmd"
     $HttpScript = Join-Path $InstallDir "server\http_server.py"
+    $HttpArgs = "`"$HttpScript`" --host `"$BindHost`" --port $Port --data_dir `"$DataDir`" --token `"$Token`""
     @"
 @echo off
 set PLUGIN_DATA=$DataDir
 set TASK_INBOX_AUTH_TOKEN=$Token
-"$RunnerPy" "$HttpScript" --host "$BindHost" --port $Port --data_dir "$DataDir"
+"$RunnerPy" $HttpArgs
 "@ | Set-Content -Path $LauncherCmd -Encoding ASCII
 
     # Stop previous node process if running
@@ -286,7 +292,7 @@ set TASK_INBOX_AUTH_TOKEN=$Token
     Start-Sleep -Milliseconds 300
 
     try {
-        $Action = New-ScheduledTaskAction -Execute $RunnerPy -Argument "`"$HttpScript`" --host `"$BindHost`" --port $Port --data_dir `"$DataDir`""
+        $Action = New-ScheduledTaskAction -Execute $RunnerPy -Argument $HttpArgs
         $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
         Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
@@ -313,7 +319,7 @@ set TASK_INBOX_AUTH_TOKEN=$Token
     }
 
     # Start background server immediately
-    Start-Process -FilePath $RunnerPy -ArgumentList "`"$HttpScript`" --host `"$BindHost`" --port $Port --data_dir `"$DataDir`"" -WindowStyle Hidden
+    Start-Process -FilePath $RunnerPy -ArgumentList $HttpArgs -WindowStyle Hidden
     Start-Sleep -Seconds 1
 
     # Local health check
