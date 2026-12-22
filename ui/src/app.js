@@ -13,7 +13,8 @@ const app = isStandaloneHttp
 
 const state = {
   range: 'today',
-  source: 'all', // all | antigravity | codex
+  node: 'all', // all | local | <peer_id>
+  source: 'all', // all | antigravity | codex | workbuddy
   project: '',
   stateFilter: 'all',
   query: '',
@@ -115,6 +116,7 @@ async function fetchTasks(silent = false) {
       project_filter: state.project,
       state_filter: state.stateFilter,
       source_filter: state.source,
+      node_filter: state.node,
       query: state.query,
     });
     if (parsed && Array.isArray(parsed.items)) {
@@ -163,8 +165,14 @@ async function fetchTasks(silent = false) {
 }
 
 async function updateTask(cid, patch, toastMsg) {
+  const item = findItem(cid);
+  const nodeId = item?.node_id || 'local';
   try {
-    await callBackendTool('app_update_task', { conversation_id: cid, ...patch });
+    await callBackendTool('app_update_task', {
+      conversation_id: cid,
+      node_id: nodeId,
+      ...patch,
+    });
     if (toastMsg) showToast(toastMsg);
     await fetchTasks(false);
   } catch (err) {
@@ -173,6 +181,8 @@ async function updateTask(cid, patch, toastMsg) {
 }
 
 async function loadDetail(cid, silent = false) {
+  const item = findItem(cid);
+  const nodeId = item?.node_id || 'local';
   if (!silent) {
     state.loadingDetail[cid] = true;
     render();
@@ -180,6 +190,7 @@ async function loadDetail(cid, silent = false) {
   try {
     const detail = await callBackendTool('app_get_task_detail', {
       conversation_id: cid,
+      node_id: nodeId,
     });
     if (detail) {
       state.details[cid] = detail;
@@ -244,6 +255,9 @@ function renderCard(item) {
   const isCodex = item.source === 'codex';
   const isWb = item.source === 'workbuddy';
   const isNeed = item.effective_state === 'need';
+  const isRemote = Boolean(item.is_remote);
+  const fedEnabled = Boolean(state.data?.federation_enabled);
+  const nodeName = item.node_name || '本机';
 
   const badges = [];
   if (isNeed) {
@@ -262,7 +276,11 @@ function renderCard(item) {
 
   const actions = [];
   if (isNeed) {
-    if (!isCodex && !isWb && state.canMessage) {
+    if (isRemote) {
+      actions.push(
+        `<button class="act-btn need-btn" data-action="focus-remote" data-id="${escapeHtml(item.conversation_id)}">🔐 去 ${escapeHtml(nodeName)} 授权</button>`,
+      );
+    } else if (!isCodex && !isWb && state.canMessage) {
       actions.push(
         `<button class="act-btn need-btn" data-action="jump-msg" data-id="${escapeHtml(item.conversation_id)}">🔐 立即去处理</button>`,
       );
@@ -291,32 +309,41 @@ function renderCard(item) {
     actions.push(
       `<button class="act-btn codex-btn" data-action="focus-codex-reply" data-id="${escapeHtml(item.conversation_id)}">💬 原地续聊</button>`,
     );
+  }
+  if (isRemote) {
     if (!isNeed) {
+      actions.push(
+        `<button class="act-btn jump-btn" data-action="focus-remote" data-id="${escapeHtml(item.conversation_id)}">🖥️ 去 ${escapeHtml(nodeName)}</button>`,
+      );
+    }
+    actions.push(
+      `<button class="act-btn" data-action="copy-title" data-id="${escapeHtml(item.conversation_id)}">📋 复制标题</button>`,
+    );
+  } else {
+    if (isCodex && !isNeed) {
       actions.push(
         `<button class="act-btn jump-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 Codex</button>`,
       );
-    }
-  } else if (isWb) {
-    if (!isNeed) {
+    } else if (isWb && !isNeed) {
       actions.push(
         `<button class="act-btn wb-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 WB</button>`,
       );
+    } else if (!isCodex && !isWb && !isNeed) {
+      if (state.canMessage) {
+        actions.push(
+          `<button class="act-btn jump-btn" data-action="jump-msg" data-id="${escapeHtml(item.conversation_id)}">↗ 直跳原对话</button>`,
+        );
+      } else {
+        actions.push(
+          `<button class="act-btn jump-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 AGY</button>`,
+        );
+      }
     }
-  } else if (state.canMessage) {
-    if (!isNeed) {
+    if (item.workspace_path) {
       actions.push(
-        `<button class="act-btn jump-btn" data-action="jump-msg" data-id="${escapeHtml(item.conversation_id)}">↗ 直跳原对话</button>`,
+        `<button class="act-btn" data-action="open-project" data-id="${escapeHtml(item.conversation_id)}" title="${escapeHtml(item.workspace_path)}">📁 项目</button>`,
       );
     }
-  } else if (!isNeed) {
-    actions.push(
-      `<button class="act-btn jump-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">↗ 去 AGY</button>`,
-    );
-  }
-  if (item.workspace_path) {
-    actions.push(
-      `<button class="act-btn" data-action="open-project" data-id="${escapeHtml(item.conversation_id)}" title="${escapeHtml(item.workspace_path)}">📁 项目</button>`,
-    );
   }
 
   const needBanner =
@@ -346,7 +373,7 @@ function renderCard(item) {
         ? `<div class="assistant-box">${escapeHtml(detail.last_assistant)}</div>`
         : `<div class="assistant-box" style="color:var(--text-3)">暂无最新回复正文</div>`;
 
-      const canAuxFile = !isStandaloneHttp && state.canMessage && detail.workspace_path;
+      const canAuxFile = !isRemote && !isStandaloneHttp && state.canMessage && detail.workspace_path;
       const dirtyHtml =
         detail.git_dirty_files && detail.git_dirty_files.length
           ? `<div>
@@ -362,22 +389,42 @@ function renderCard(item) {
           : '';
 
       const draft = state.replyDrafts[item.conversation_id] || '';
+      const remoteApps = Array.isArray(item.remote_apps) && item.remote_apps.length ? item.remote_apps : ['Windows App', 'RustDesk'];
       const continueHtml = isCodex
         ? `
           <div class="reply-box">
-            <div class="detail-section-label" style="margin:0;color:var(--codex)">💬 原地继续对话（直接写回 Codex 原会话，项目内完全连贯）</div>
+            <div class="detail-section-label" style="margin:0;color:var(--codex)">💬 原地继续对话（直接写回${isRemote ? ` ${escapeHtml(nodeName)}` : ''} Codex 原会话，项目内完全连贯）</div>
             <textarea class="reply-textarea" data-reply-id="${escapeHtml(item.conversation_id)}" placeholder="输入追问内容... (Cmd+Enter 发送)">${escapeHtml(draft)}</textarea>
             <div class="reply-footer">
               <span>执行后自动刷新回复，回 Codex 项目下可见</span>
               <div style="display:flex;gap:6px">
-                <button class="act-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">切到 Codex</button>
+                ${
+                  isRemote
+                    ? `<button class="act-btn" data-action="focus-remote" data-id="${escapeHtml(item.conversation_id)}">🖥️ ${escapeHtml(remoteApps[0])}</button>`
+                    : `<button class="act-btn" data-action="focus-app" data-id="${escapeHtml(item.conversation_id)}">切到 Codex</button>`
+                }
                 <button class="act-btn codex-btn" data-action="send-codex-reply" data-id="${escapeHtml(item.conversation_id)}">发送续聊 ↵</button>
               </div>
             </div>
           </div>
         `
-        : isWb
+        : isRemote
           ? `
+          <div class="agy-continue-tip" style="background:rgba(99, 102, 241, 0.12)">
+            <span>远端 ${escapeHtml(nodeName)} · 自动复制标题并打开远程桌面：</span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              ${remoteApps
+                .map(
+                  (appName, idx) =>
+                    `<button class="act-btn ${idx === 0 ? 'jump-btn' : ''}" data-action="focus-remote" data-app="${escapeHtml(appName)}" data-id="${escapeHtml(item.conversation_id)}">${idx === 0 ? '🖥️ ' : ''}${escapeHtml(appName)}</button>`,
+                )
+                .join('')}
+              <button class="act-btn" data-action="copy-title" data-id="${escapeHtml(item.conversation_id)}">📋 复制标题</button>
+            </div>
+          </div>
+        `
+          : isWb
+            ? `
           <div class="agy-continue-tip" style="background:var(--wb-bg)">
             <span>在 WorkBuddy 原对话继续：</span>
             <div style="display:flex;gap:5px;flex-wrap:wrap">
@@ -386,7 +433,7 @@ function renderCard(item) {
             </div>
           </div>
         `
-          : `
+            : `
           <div class="agy-continue-tip">
             <span>在原 Antigravity 对话中连贯续聊：</span>
             <div style="display:flex;gap:5px;flex-wrap:wrap">
@@ -433,12 +480,17 @@ function renderCard(item) {
     }
   }
 
+  const nodeBadgeHtml = fedEnabled
+    ? `<span class="node-badge ${isRemote ? 'remote' : ''}">${isRemote ? '🖥️ ' : ''}${escapeHtml(nodeName)}</span>`
+    : '';
+
   return `
     <div class="card state-${escapeHtml(item.effective_state)}" data-card-id="${escapeHtml(item.conversation_id)}">
       <div class="card-top">
         <div class="card-main" data-action="toggle-expand" data-id="${escapeHtml(item.conversation_id)}">
           <div class="card-title-row">
             <button class="star-btn ${item.starred ? 'starred' : ''}" data-action="toggle-star" data-id="${escapeHtml(item.conversation_id)}" title="星标置顶">${item.starred ? '★' : '☆'}</button>
+            ${nodeBadgeHtml}
             <span class="src-badge src-${escapeHtml(item.source)}">${escapeHtml(item.source_label)}</span>
             <span class="proj-pill" title="${escapeHtml(item.workspace_path || item.project_name)}">${escapeHtml(item.project_name)}</span>
             <span class="card-title">${escapeHtml(item.title)}</span>
@@ -489,7 +541,27 @@ function render() {
     return;
   }
 
-  const { counts, projects, items, source_counts = {} } = state.data;
+  const { counts, projects, items, source_counts = {}, federation_enabled = false, nodes_status = [], node_counts = {} } = state.data;
+
+  const nodeBarHtml = federation_enabled
+    ? `
+      <div class="node-bar">
+        <button class="node-pill ${state.node === 'all' ? 'active' : ''}" data-action="set-node" data-node="all">
+          全部机器 (${node_counts.all ?? 0})
+        </button>
+        ${nodes_status
+          .map(
+            (n) => `
+          <button class="node-pill ${state.node === n.id ? 'active' : ''} ${n.online ? '' : 'offline'}" data-action="set-node" data-node="${escapeHtml(n.id)}" title="${n.online ? `${n.latency_ms || 0}ms` : escapeHtml(n.error || '离线')}">
+            <span class="node-dot ${n.online ? '' : 'offline'}"></span>
+            <span>${escapeHtml(n.name)} ${n.online ? `(${n.count ?? 0})` : '离线'}</span>
+          </button>
+        `,
+          )
+          .join('')}
+      </div>
+    `
+    : '';
 
   const needItems = items.filter((x) => x.effective_state === 'need');
   const runningItems = items.filter((x) => x.effective_state === 'running');
@@ -543,13 +615,15 @@ function render() {
         <div class="brand">
           <span class="live-dot" title="实时同步 AGY + Codex + WorkBuddy"></span>
           <span class="brand-title">Task Inbox</span>
-          <span class="mode-pill">${isStandaloneHttp ? '三端悬浮' : '三端'}</span>
+          <span class="mode-pill">${federation_enabled ? '多机联邦' : isStandaloneHttp ? '三端悬浮' : '三端'}</span>
         </div>
         <div class="header-actions">
           ${sendAllBtn}
           <button class="icon-btn" data-action="refresh">↻ 刷新</button>
         </div>
       </header>
+
+      ${nodeBarHtml}
 
       <div class="kpi-strip">
         <button class="kpi-card tone-need ${needCount > 0 ? 'tone-need-alert' : ''} ${state.stateFilter === 'need' ? 'active' : ''}" data-action="filter-state" data-filter="need">
@@ -617,6 +691,7 @@ function findItem(cid) {
 }
 
 async function submitCodexReply(cid) {
+  const item = findItem(cid);
   const ta = document.querySelector(`.reply-textarea[data-reply-id="${cid}"]`);
   const prompt = (ta ? ta.value : state.replyDrafts[cid] || '').trim();
   if (!prompt) {
@@ -626,6 +701,7 @@ async function submitCodexReply(cid) {
   try {
     const res = await callBackendTool('app_reply_codex', {
       conversation_id: cid,
+      node_id: item?.node_id || 'local',
       prompt,
     });
     if (res?.ok) {
@@ -709,6 +785,14 @@ function bindEvents() {
     if (action === 'filter-state') {
       const f = target.getAttribute('data-filter');
       state.stateFilter = state.stateFilter === f ? 'all' : f;
+      state.confirmBulkDone = false;
+      await fetchTasks(false);
+      return;
+    }
+
+    if (action === 'set-node') {
+      state.node = target.getAttribute('data-node') || 'all';
+      state.project = '';
       state.confirmBulkDone = false;
       await fetchTasks(false);
       return;
@@ -808,6 +892,25 @@ function bindEvents() {
       return;
     }
 
+    if (action === 'focus-remote') {
+      const item = findItem(cid);
+      if (!item) return;
+      const preferredApp = target.getAttribute('data-app') || '';
+      const res = await callBackendTool('app_focus_remote', {
+        node_id: item.node_id || '',
+        source: item.source,
+        title: item.title,
+        conversation_id: item.conversation_id,
+        preferred_app: preferredApp,
+      });
+      if (window.webkit?.messageHandlers?.inboxBridge) {
+        window.webkit.messageHandlers.inboxBridge.postMessage('hide');
+      } else {
+        showToast(res?.hint || '已打开远程桌面并复制标题');
+      }
+      return;
+    }
+
     if (action === 'focus-app') {
       const item = findItem(cid);
       if (!item) return;
@@ -866,7 +969,10 @@ function bindEvents() {
       state.confirmBulkDone = false;
       const pendingIds = (state.data?.items || [])
         .filter((x) => x.effective_state === 'needs_review')
-        .map((x) => x.conversation_id);
+        .map((x) => ({
+          conversation_id: x.conversation_id,
+          node_id: x.node_id || 'local',
+        }));
       if (!pendingIds.length) return;
       try {
         await callBackendTool('app_bulk_mark_done', {

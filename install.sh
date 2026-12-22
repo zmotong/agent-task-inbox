@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO_URL="${TASK_INBOX_REPO_URL:-https://github.com/zmotong/agent-task-inbox.git}"
+REPO_REF="${TASK_INBOX_REF:-main}"
 INSTALL_DIR="${TASK_INBOX_INSTALL_DIR:-$HOME/.gemini/config/plugins/task-inbox}"
 DATA_DIR="${TASK_INBOX_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/task-inbox}"
 LAUNCH_AGENT_LABEL="com.local.task-inbox-float"
@@ -62,8 +63,8 @@ if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/server/mcp_server.py" && -f "$SCRIPT_D
 else
   command -v git >/dev/null 2>&1 || { err "git is required for remote installation."; exit 1; }
   TMP_CLONE="$(mktemp -d -t agent-task-inbox-XXXXXX)"
-  log "Cloning $REPO_URL ..."
-  git clone --depth 1 "$REPO_URL" "$TMP_CLONE"
+  log "Cloning $REPO_URL (ref: $REPO_REF)..."
+  git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$TMP_CLONE"
   SRC_DIR="$TMP_CLONE"
 fi
 

@@ -57,9 +57,16 @@ def load_app_html() -> str:
 def format_markdown_brief(data: dict[str, Any]) -> str:
     counts = data["counts"]
     src_counts = data.get("source_counts", {})
+    fed = bool(data.get("federation_enabled"))
     items = data["items"]
+    nodes_hdr = ""
+    if fed:
+        nodes_st = data.get("nodes_status") or []
+        nodes_hdr = " | 节点: " + ", ".join(
+            f"{n['name']}({'在线' if n.get('online') else '离线'})" for n in nodes_st
+        )
     lines = [
-        f"## Task Inbox ({data['range']} · AGY {src_counts.get('antigravity', 0)} / Codex {src_counts.get('codex', 0)} / WB {src_counts.get('workbuddy', 0)})",
+        f"## Task Inbox ({data['range']} · AGY {src_counts.get('antigravity', 0)} / Codex {src_counts.get('codex', 0)} / WB {src_counts.get('workbuddy', 0)}{nodes_hdr})",
         f"- **🔐 need**: {counts.get('need', 0)}  |  **待看**: {counts['pending_total']}  |  **执行中**: {counts['running']}  |  **需跟进**: {counts['follow_up']}  |  **已完结**: {counts['done']}",
         "",
     ]
@@ -81,8 +88,9 @@ def format_markdown_brief(data: dict[str, Any]) -> str:
             dirty = f" · `{x['git_dirty_count']}改动`" if x["git_dirty_count"] > 0 else ""
             need_txt = f" · **🔐 {x['need_reason']}**" if x.get("need_reason") else ""
             note = f" — _{x['note']}_" if x["note"] else ""
-            tag = f"[{x['source_label']}]"
-            if x["source"] == "antigravity":
+            node_tag = f"[{x['node_name']}]" if fed and x.get("node_name") else ""
+            tag = f"{node_tag}[{x['source_label']}]"
+            if x["source"] == "antigravity" and not x.get("is_remote"):
                 label = f"{tag} [{x['project_name']} · {x['title']}](conversation://{x['conversation_id']})"
             elif x["source"] == "codex":
                 label = f"{tag} **{x['project_name']} · {x['title']}** (`{x['conversation_id']}`)"
@@ -115,8 +123,8 @@ def task_inbox_app_html() -> str:
     name="open_task_inbox",
     title="Task Inbox",
     description=(
-        "Open the cross-project Task Inbox UI (Antigravity + Codex) and return "
-        "a clickable Markdown summary of running, pending-review, follow-up, and done conversations."
+        "Open the cross-project Task Inbox UI (Antigravity + Codex + WorkBuddy, optional multi-machine federation) "
+        "and return a clickable Markdown summary of need, running, pending-review, follow-up, and done conversations."
     ),
     meta=PANE_META,
 )
@@ -125,6 +133,7 @@ def open_task_inbox(
     project_filter: str = "",
     state_filter: str = "all",
     source_filter: str = "all",
+    node_filter: str = "all",
     query: str = "",
 ) -> CallToolResult:
     data = get_store().list_tasks(
@@ -132,6 +141,7 @@ def open_task_inbox(
         project_filter=project_filter or "",
         state_filter=state_filter or "all",
         source_filter=source_filter or "all",
+        node_filter=node_filter or "all",
         query=query or "",
     )
     summary_md = format_markdown_brief(data)
@@ -146,7 +156,7 @@ def open_task_inbox(
     title="Update task triage status",
     description=(
         "Update a conversation's triage state ('needs_review', 'follow_up', 'done', 'muted'), "
-        "optional follow-up note, or starred flag."
+        "optional follow-up note, or starred flag (supports remote node_id)."
     ),
 )
 def mark_task_status(
@@ -154,12 +164,14 @@ def mark_task_status(
     triage_state: str | None = None,
     note: str | None = None,
     starred: bool | None = None,
+    node_id: str = "",
 ) -> dict[str, Any]:
     return get_store().update_task(
         conversation_id=conversation_id,
         triage_state=triage_state,
         note=note,
         starred=starred,
+        node_id=node_id,
     )
 
 
@@ -169,6 +181,7 @@ def app_list_tasks(
     project_filter: str = "",
     state_filter: str = "all",
     source_filter: str = "all",
+    node_filter: str = "all",
     query: str = "",
     include_muted: bool = False,
 ) -> dict[str, Any]:
@@ -177,6 +190,7 @@ def app_list_tasks(
         project_filter=project_filter or "",
         state_filter=state_filter or "all",
         source_filter=source_filter or "all",
+        node_filter=node_filter or "all",
         query=query or "",
         include_muted=bool(include_muted),
     )
@@ -189,6 +203,7 @@ def app_update_task(
     note: str | None = None,
     starred: bool | None = None,
     title_override: str | None = None,
+    node_id: str = "",
 ) -> dict[str, Any]:
     return get_store().update_task(
         conversation_id=conversation_id,
@@ -196,17 +211,18 @@ def app_update_task(
         note=note,
         starred=starred,
         title_override=title_override,
+        node_id=node_id,
     )
 
 
 @mcp.tool(name="app_bulk_mark_done", meta=APP_ONLY_META)
-def app_bulk_mark_done(conversation_ids: list[str]) -> dict[str, Any]:
+def app_bulk_mark_done(conversation_ids: list[Any]) -> dict[str, Any]:
     return get_store().bulk_mark_done(conversation_ids)
 
 
 @mcp.tool(name="app_get_task_detail", meta=APP_ONLY_META)
-def app_get_task_detail(conversation_id: str) -> dict[str, Any]:
-    return get_store().get_task_detail(conversation_id)
+def app_get_task_detail(conversation_id: str, node_id: str = "") -> dict[str, Any]:
+    return get_store().get_task_detail(conversation_id, node_id=node_id)
 
 
 @mcp.tool(name="app_open_project", meta=APP_ONLY_META)
@@ -219,9 +235,26 @@ def app_focus_app(source: str, title: str = "", conversation_id: str = "") -> di
     return get_store().focus_app(source=source, title=title, conversation_id=conversation_id)
 
 
+@mcp.tool(name="app_focus_remote", meta=APP_ONLY_META)
+def app_focus_remote(
+    node_id: str,
+    source: str = "antigravity",
+    title: str = "",
+    conversation_id: str = "",
+    preferred_app: str = "",
+) -> dict[str, Any]:
+    return get_store().focus_remote(
+        node_id=node_id,
+        source=source,
+        title=title,
+        conversation_id=conversation_id,
+        preferred_app=preferred_app,
+    )
+
+
 @mcp.tool(name="app_reply_codex", meta=APP_ONLY_META)
-def app_reply_codex(conversation_id: str, prompt: str) -> dict[str, Any]:
-    return get_store().start_codex_reply(conversation_id=conversation_id, prompt=prompt)
+def app_reply_codex(conversation_id: str, prompt: str, node_id: str = "") -> dict[str, Any]:
+    return get_store().start_codex_reply(conversation_id=conversation_id, prompt=prompt, node_id=node_id)
 
 
 def main() -> None:

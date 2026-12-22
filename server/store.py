@@ -12,7 +12,11 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -52,6 +56,47 @@ CONFIRM_QUESTION_TOOLS = {
 }
 
 PENDING_TOOL_NEED_DELAY_SEC = int(os.environ.get("TASK_INBOX_NEED_DELAY_SEC", "12"))
+PEER_TIMEOUT_SEC = float(os.environ.get("TASK_INBOX_PEER_TIMEOUT", "1.4"))
+LOCAL_NODE_ID = "local"
+
+
+def get_nodes_config_path(data_dir: str | None = None) -> Path:
+    return get_data_dir(data_dir) / "nodes.json"
+
+
+def load_nodes_config(data_dir: str | None = None) -> dict[str, Any]:
+    default_self = "Mac" if platform.system() == "Darwin" else ("Win" if platform.system() == "Windows" else platform.node().split(".")[0] or "Local")
+    cfg_path = get_nodes_config_path(data_dir)
+    if not cfg_path.is_file():
+        return {"self_name": default_self, "auth_token": "", "peers": []}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"self_name": default_self, "auth_token": "", "peers": []}
+        peers = raw.get("peers") if isinstance(raw.get("peers"), list) else []
+        clean_peers = [p for p in peers if isinstance(p, dict) and p.get("id") and p.get("url")]
+        return {
+            "self_name": str(raw.get("self_name") or default_self),
+            "auth_token": str(raw.get("auth_token") or ""),
+            "peers": clean_peers,
+        }
+    except Exception:
+        return {"self_name": default_self, "auth_token": "", "peers": []}
+
+
+def call_peer_api(peer: dict[str, Any], name: str, arguments: dict[str, Any], timeout: float = PEER_TIMEOUT_SEC) -> dict[str, Any]:
+    base_url = str(peer.get("url") or "").rstrip("/")
+    token = str(peer.get("token") or "")
+    body = json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Task-Inbox-Peer": "1",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(f"{base_url}/api/tool", data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def find_codex_bin() -> str | None:
@@ -179,7 +224,7 @@ def format_local_time(dt: datetime | None) -> dict[str, str]:
 
 
 def extract_project_from_uris(workspace_uris_raw: str | list[str] | None) -> tuple[str, str]:
-    """Return (project_name, primary_path)."""
+    """Return (project_name, primary_path). Handles both POSIX and Windows paths/file URIs."""
     uris: list[str] = []
     if isinstance(workspace_uris_raw, list):
         uris = [str(x) for x in workspace_uris_raw if x]
@@ -202,13 +247,25 @@ def extract_project_from_uris(workspace_uris_raw: str | list[str] | None) -> tup
     if first.startswith("file://"):
         parsed_url = urlparse(first)
         path_str = unquote(parsed_url.path)
+        # On Windows, file:///C:/Users/... produces leading '/C:/Users/...'
+        if re.match(r"^/[A-Za-z]:[\\/]", path_str):
+            path_str = path_str[1:]
     else:
         path_str = unquote(first)
 
-    path_str = path_str.rstrip("/")
-    if not path_str or path_str == str(Path.home()):
+    path_str = path_str.rstrip("/\\")
+    if not path_str:
+        return ("通用对话", "")
+
+    # Treat home directories (POSIX or Windows C:\Users\<name>) as generic workspace
+    home_norm = str(Path.home()).replace("\\", "/").rstrip("/").lower()
+    norm = path_str.replace("\\", "/").rstrip("/")
+    if norm.lower() == home_norm or re.match(r"^[A-Za-z]:/Users/[^/]+$", norm, flags=re.IGNORECASE):
         return ("通用对话", path_str)
-    name = os.path.basename(path_str) or path_str
+
+    # Split on both '/' and '\' so Windows paths parse cleanly even when rendered on macOS
+    parts = [p for p in re.split(r"[\\/]+", path_str) if p]
+    name = parts[-1] if parts else path_str
     return (name, path_str)
 
 
@@ -534,8 +591,15 @@ def copy_to_clipboard(text: str) -> bool:
     env = os.environ.copy()
     env["LANG"] = "en_US.UTF-8"
     env["LC_ALL"] = "en_US.UTF-8"
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        try:
+            subprocess.run(["clip"], input=text.encode("utf-16le"), timeout=2.0, check=False)
+            return True
+        except Exception:
+            return False
     cmds: list[list[str]] = []
-    if platform.system() == "Darwin":
+    if sys_name == "Darwin":
         cmds.append(["pbcopy"])
     else:
         for cand in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
@@ -552,8 +616,21 @@ def copy_to_clipboard(text: str) -> bool:
 
 class TaskInboxStore:
     def __init__(self, data_dir: str | None = None):
-        self.db_path = get_db_path(data_dir)
+        self.data_dir = get_data_dir(data_dir)
+        self.db_path = self.data_dir / "inbox.db"
         self._init_db()
+
+    def _get_nodes_cfg(self) -> dict[str, Any]:
+        return load_nodes_config(str(self.data_dir))
+
+    def _find_peer(self, node_id: str | None) -> dict[str, Any] | None:
+        nid = (node_id or "").strip()
+        if not nid or nid == LOCAL_NODE_ID:
+            return None
+        for p in self._get_nodes_cfg().get("peers", []):
+            if str(p.get("id")) == nid:
+                return p
+        return None
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
@@ -858,7 +935,7 @@ class TaskInboxStore:
         if not SUMMARIES_DB_PATH.is_file():
             return {}
         try:
-            uri = f"file:{SUMMARIES_DB_PATH}?mode=ro"
+            uri = f"file:{SUMMARIES_DB_PATH.as_posix()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -892,7 +969,7 @@ class TaskInboxStore:
         if not CODEX_STATE_DB_PATH.is_file():
             return {}
         try:
-            uri = f"file:{CODEX_STATE_DB_PATH}?mode=ro"
+            uri = f"file:{CODEX_STATE_DB_PATH.as_posix()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -929,11 +1006,13 @@ class TaskInboxStore:
             if not db_path.is_file():
                 continue
             try:
-                uri = f"file:{db_path}?mode=ro"
+                uri = f"file:{db_path.as_posix()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, timeout=2.0)
                 conn.row_factory = sqlite3.Row
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                transport_clause = "AND (transport IS NULL OR transport = '' OR transport = 'local')" if "transport" in cols else ""
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT
                         id, cwd, title, custom_title, status,
                         created_at, updated_at, last_activity_at,
@@ -941,6 +1020,7 @@ class TaskInboxStore:
                     FROM sessions
                     WHERE deleted_at IS NULL
                       AND (is_background_automation IS NULL OR is_background_automation = 0)
+                      {transport_clause}
                     ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC
                     LIMIT ?
                     """,
@@ -983,9 +1063,16 @@ class TaskInboxStore:
         project_filter: str = "",
         state_filter: str = "all",
         source_filter: str = "all",
+        node_filter: str = "all",
         query: str = "",
         include_muted: bool = False,
+        local_only: bool = False,
     ) -> dict[str, Any]:
+        nodes_cfg = self._get_nodes_cfg()
+        self_name = nodes_cfg["self_name"]
+        peers = [] if local_only else list(nodes_cfg.get("peers") or [])
+        federation_enabled = bool(peers)
+
         agy_map = self._read_agy_summaries(limit=200)
         codex_map = self._read_codex_threads(limit=180)
         wb_map = self._read_workbuddy_sessions(limit=180)
@@ -1216,6 +1303,10 @@ class TaskInboxStore:
             raw_items.append(
                 {
                     "conversation_id": cid,
+                    "node_id": LOCAL_NODE_ID,
+                    "node_name": self_name,
+                    "is_remote": False,
+                    "remote_apps": [],
                     "source": source,
                     "source_label": source_label,
                     "can_inline_reply": source == "codex",
@@ -1253,20 +1344,136 @@ class TaskInboxStore:
                 }
             )
 
-        # Source counts (before source_filter)
+        # Pull remote federated peers in parallel (with strict short timeout so offline peers never block local UI)
+        nodes_status: list[dict[str, Any]] = [
+            {
+                "id": LOCAL_NODE_ID,
+                "name": self_name,
+                "online": True,
+                "is_remote": False,
+                "latency_ms": 0,
+                "count": len(raw_items),
+            }
+        ]
+
+        if peers:
+            def _fetch_peer(p: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                pid = str(p["id"])
+                pname = str(p.get("name") or pid)
+                remote_apps = p.get("remote_apps") if isinstance(p.get("remote_apps"), list) and p.get("remote_apps") else ["Windows App", "RustDesk"]
+                t0 = time.perf_counter()
+                try:
+                    resp = call_peer_api(
+                        p,
+                        "app_list_tasks",
+                        {
+                            "range_filter": range_filter,
+                            "project_filter": "",
+                            "state_filter": "all",
+                            "source_filter": "all",
+                            "node_filter": "all",
+                            "query": "",
+                            "include_muted": include_muted,
+                            "local_only": True,
+                        },
+                        timeout=PEER_TIMEOUT_SEC,
+                    )
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    p_items = resp.get("items") if isinstance(resp, dict) else []
+                    tagged: list[dict[str, Any]] = []
+                    for it in p_items or []:
+                        if not isinstance(it, dict):
+                            continue
+                        it_copy = dict(it)
+                        it_copy["node_id"] = pid
+                        it_copy["node_name"] = pname
+                        it_copy["is_remote"] = True
+                        it_copy["remote_apps"] = remote_apps
+                        tagged.append(it_copy)
+                    return (
+                        {
+                            "id": pid,
+                            "name": pname,
+                            "online": True,
+                            "is_remote": True,
+                            "latency_ms": latency_ms,
+                            "count": len(tagged),
+                            "remote_apps": remote_apps,
+                        },
+                        tagged,
+                    )
+                except Exception as exc:
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    return (
+                        {
+                            "id": pid,
+                            "name": pname,
+                            "online": False,
+                            "is_remote": True,
+                            "latency_ms": latency_ms,
+                            "count": 0,
+                            "error": str(exc)[:120],
+                            "remote_apps": remote_apps,
+                        },
+                        [],
+                    )
+
+            with ThreadPoolExecutor(max_workers=min(6, len(peers))) as pool:
+                peer_results = list(pool.map(_fetch_peer, peers))
+
+            # Merge & deduplicate by conversation_id (protects against same-account cloud sync duplicates)
+            merged_by_cid: dict[str, dict[str, Any]] = {x["conversation_id"]: x for x in raw_items}
+
+            def _dedup_rank(item: dict[str, Any]) -> tuple[int, int, float, int]:
+                ts = parse_dt(item.get("last_activity_iso"))
+                return (
+                    1 if item.get("effective_state") == "need" else 0,
+                    1 if item.get("is_running") else 0,
+                    ts.timestamp() if ts else 0.0,
+                    0 if item.get("is_remote") else 1,
+                )
+
+            for st, p_items in peer_results:
+                nodes_status.append(st)
+                for it in p_items:
+                    cid = str(it.get("conversation_id") or "")
+                    if not cid:
+                        continue
+                    prev = merged_by_cid.get(cid)
+                    if prev is None or _dedup_rank(it) > _dedup_rank(prev):
+                        merged_by_cid[cid] = it
+
+            raw_items = list(merged_by_cid.values())
+
+        # Node counts before node_filter
+        node_counts: dict[str, int] = {"all": len(raw_items)}
+        for x in raw_items:
+            nid = x.get("node_id") or LOCAL_NODE_ID
+            node_counts[nid] = node_counts.get(nid, 0) + 1
+        for st in nodes_status:
+            st["count"] = node_counts.get(st["id"], 0)
+
+        # Apply node_filter
+        if node_filter and node_filter != "all":
+            node_scoped = [x for x in raw_items if (x.get("node_id") or LOCAL_NODE_ID) == node_filter]
+        else:
+            node_filter = "all"
+            node_scoped = raw_items
+
+        # Source counts (before source_filter, within selected node)
         source_counts = {
-            "all": len(raw_items),
-            "antigravity": sum(1 for x in raw_items if x["source"] == "antigravity"),
-            "codex": sum(1 for x in raw_items if x["source"] == "codex"),
-            "workbuddy": sum(1 for x in raw_items if x["source"] == "workbuddy"),
+            "all": len(node_scoped),
+            "antigravity": sum(1 for x in node_scoped if x["source"] == "antigravity"),
+            "codex": sum(1 for x in node_scoped if x["source"] == "codex"),
+            "workbuddy": sum(1 for x in node_scoped if x["source"] == "workbuddy"),
         }
 
         # Apply source_filter
         if source_filter and source_filter in ("antigravity", "codex", "workbuddy"):
-            scoped = [x for x in raw_items if x["source"] == source_filter]
+            scoped = [x for x in node_scoped if x["source"] == source_filter]
         else:
             source_filter = "all"
-            scoped = raw_items
+            scoped = node_scoped
 
         projects_counter: dict[str, int] = {}
         for x in scoped:
@@ -1284,9 +1491,10 @@ class TaskInboxStore:
                     x["preview"],
                     x["project_name"],
                     x["note"],
-                    x["need_reason"],
+                    x.get("need_reason", ""),
                     x["last_user_prompt"],
                     x["source_label"],
+                    x.get("node_name", ""),
                     x["conversation_id"],
                 ]).lower()
                 if q_low not in haystack:
@@ -1335,11 +1543,15 @@ class TaskInboxStore:
         return {
             "generated_at": utc_now_iso(),
             "range": range_filter,
+            "federation_enabled": federation_enabled,
+            "node_filter": node_filter,
+            "nodes_status": nodes_status,
+            "node_counts": node_counts,
             "source_filter": source_filter,
             "source_counts": source_counts,
             "counts": counts,
             "projects": projects,
-            "items": filtered[:160],
+            "items": filtered[:200],
         }
 
     def update_task(
@@ -1349,7 +1561,23 @@ class TaskInboxStore:
         note: str | None = None,
         starred: bool | None = None,
         title_override: str | None = None,
+        node_id: str = "",
     ) -> dict[str, Any]:
+        peer = self._find_peer(node_id)
+        if peer is not None:
+            return call_peer_api(
+                peer,
+                "app_update_task",
+                {
+                    "conversation_id": conversation_id,
+                    "triage_state": triage_state,
+                    "note": note,
+                    "starred": starred,
+                    "title_override": title_override,
+                    "node_id": LOCAL_NODE_ID,
+                },
+                timeout=max(PEER_TIMEOUT_SEC, 3.0),
+            )
         cid = conversation_id.strip()
         if not cid:
             raise ValueError("conversation_id is required")
@@ -1437,13 +1665,14 @@ class TaskInboxStore:
                         note = ?,
                         starred = ?,
                         title_override = ?,
+                        hook_status = CASE WHEN ? IN ('done', 'muted') THEN 'idle' ELSE hook_status END,
                         approval_state = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE approval_state END,
                         pending_tool_name = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE pending_tool_name END,
                         pending_tool_detail = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE pending_tool_detail END,
                         pending_tool_at = CASE WHEN ? IN ('done', 'muted') THEN '' ELSE pending_tool_at END
                     WHERE conversation_id = ?
                     """,
-                    (new_state, reviewed_mod, reviewed_at, new_note, new_starred, new_title, new_state, new_state, new_state, new_state, cid),
+                    (new_state, reviewed_mod, reviewed_at, new_note, new_starred, new_title, new_state, new_state, new_state, new_state, new_state, cid),
                 )
 
             if triage_state is not None:
@@ -1454,15 +1683,52 @@ class TaskInboxStore:
 
         return {"ok": True, "conversation_id": cid, "triage_state": triage_state}
 
-    def bulk_mark_done(self, conversation_ids: list[str]) -> dict[str, Any]:
+    def bulk_mark_done(self, conversation_ids: list[Any]) -> dict[str, Any]:
+        local_ids: list[str] = []
+        by_peer: dict[str, list[str]] = {}
+        for entry in conversation_ids:
+            if isinstance(entry, dict):
+                cid = str(entry.get("conversation_id") or "").strip()
+                nid = str(entry.get("node_id") or LOCAL_NODE_ID).strip()
+            else:
+                cid = str(entry or "").strip()
+                nid = LOCAL_NODE_ID
+            if not cid:
+                continue
+            if nid and nid != LOCAL_NODE_ID:
+                by_peer.setdefault(nid, []).append(cid)
+            else:
+                local_ids.append(cid)
+
         count = 0
-        for cid in conversation_ids:
-            if cid and cid.strip():
-                self.update_task(cid.strip(), triage_state="done")
-                count += 1
+        for cid in local_ids:
+            self.update_task(cid, triage_state="done")
+            count += 1
+        for nid, cids in by_peer.items():
+            peer = self._find_peer(nid)
+            if peer is not None:
+                try:
+                    res = call_peer_api(peer, "app_bulk_mark_done", {"conversation_ids": cids}, timeout=4.0)
+                    count += int(res.get("updated") or len(cids))
+                except Exception:
+                    pass
         return {"ok": True, "updated": count}
 
-    def get_task_detail(self, conversation_id: str) -> dict[str, Any]:
+    def get_task_detail(self, conversation_id: str, node_id: str = "") -> dict[str, Any]:
+        peer = self._find_peer(node_id)
+        if peer is not None:
+            res = call_peer_api(
+                peer,
+                "app_get_task_detail",
+                {"conversation_id": conversation_id, "node_id": LOCAL_NODE_ID},
+                timeout=max(PEER_TIMEOUT_SEC, 3.0),
+            )
+            if isinstance(res, dict):
+                res["node_id"] = str(peer["id"])
+                res["node_name"] = str(peer.get("name") or peer["id"])
+                res["is_remote"] = True
+                res["remote_apps"] = peer.get("remote_apps") or ["Windows App", "RustDesk"]
+            return res
         cid = conversation_id.strip()
         agy_map = self._read_agy_summaries(limit=250)
         codex_map = self._read_codex_threads(limit=250)
@@ -1556,11 +1822,69 @@ class TaskInboxStore:
         if not p or not os.path.isdir(p):
             return {"ok": False, "error": "工作区目录不存在"}
         try:
-            opener = "open" if platform.system() == "Darwin" else "xdg-open"
-            subprocess.Popen([opener, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sys_name = platform.system()
+            if sys_name == "Windows":
+                os.startfile(p)  # type: ignore[attr-defined]
+            else:
+                opener = "open" if sys_name == "Darwin" else "xdg-open"
+                subprocess.Popen([opener, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return {"ok": True, "path": p}
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    def focus_remote(
+        self,
+        node_id: str,
+        source: str = "antigravity",
+        title: str = "",
+        conversation_id: str = "",
+        preferred_app: str = "",
+    ) -> dict[str, Any]:
+        """Copy search key to local clipboard and bring preferred remote desktop app (Windows App -> RustDesk) to front."""
+        peer = self._find_peer(node_id)
+        peer_name = str(peer.get("name") or node_id) if peer else (node_id or "远端电脑")
+        copy_target = conversation_id if source == "codex" and conversation_id else title
+        copied = copy_to_clipboard(copy_target) if copy_target else False
+
+        apps: list[str] = []
+        if preferred_app and preferred_app.strip():
+            apps.append(preferred_app.strip())
+        configured = peer.get("remote_apps") if peer and isinstance(peer.get("remote_apps"), list) else []
+        for a in configured or ["Windows App", "RustDesk"]:
+            if str(a) not in apps:
+                apps.append(str(a))
+        for fallback in ("Windows App", "Microsoft Remote Desktop", "RustDesk"):
+            if fallback not in apps:
+                apps.append(fallback)
+
+        launched = ""
+        if platform.system() == "Darwin":
+            for app_name in apps:
+                app_paths = [
+                    Path("/Applications") / f"{app_name}.app",
+                    Path.home() / "Applications" / f"{app_name}.app",
+                ]
+                if any(p.exists() for p in app_paths):
+                    try:
+                        subprocess.Popen(["open", "-a", app_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        launched = app_name
+                        break
+                    except Exception:
+                        continue
+
+        if launched:
+            return {
+                "ok": True,
+                "copied": copied,
+                "launched_app": launched,
+                "hint": f"已打开 {launched} 连接 {peer_name}，并复制{'会话 ID' if source == 'codex' else '标题'}",
+            }
+        return {
+            "ok": True,
+            "copied": copied,
+            "launched_app": "",
+            "hint": f"已复制{'会话 ID' if source == 'codex' else '标题'}（未检测到已安装的远程软件：{', '.join(apps[:2])}）",
+        }
 
     def focus_app(self, source: str, title: str = "", conversation_id: str = "") -> dict[str, Any]:
         copied = False
@@ -1604,8 +1928,16 @@ class TaskInboxStore:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def start_codex_reply(self, conversation_id: str, prompt: str) -> dict[str, Any]:
+    def start_codex_reply(self, conversation_id: str, prompt: str, node_id: str = "") -> dict[str, Any]:
         """Run `codex exec resume <id>` asynchronously so the turn appends natively to the original Codex thread."""
+        peer = self._find_peer(node_id)
+        if peer is not None:
+            return call_peer_api(
+                peer,
+                "app_reply_codex",
+                {"conversation_id": conversation_id, "prompt": prompt, "node_id": LOCAL_NODE_ID},
+                timeout=max(PEER_TIMEOUT_SEC, 4.0),
+            )
         cid = conversation_id.strip()
         msg = (prompt or "").strip()
         if not cid or not msg:

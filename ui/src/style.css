@@ -472,6 +472,72 @@ textarea {
   color: var(--wb);
 }
 
+.node-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--bg-3);
+  color: var(--text-2);
+}
+
+.node-badge.remote {
+  background: rgba(99, 102, 241, 0.14);
+  color: #6366f1;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .node-badge.remote {
+    background: rgba(129, 140, 248, 0.18);
+    color: #a5b4fc;
+  }
+}
+
+.node-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.node-pill.active {
+  background: var(--accent-bg);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.node-pill.offline {
+  opacity: 0.6;
+}
+
+.node-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.node-dot.offline {
+  background: var(--text-3);
+}
+
 .proj-pill {
   display: inline-flex;
   align-items: center;

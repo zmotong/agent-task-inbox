@@ -1,8 +1,8 @@
 {
   "name": "task-inbox",
   "displayName": "Task Inbox",
-  "version": "2.2.0",
-  "description": "Unified Antigravity + Codex + WorkBuddy conversation triage inbox with native macOS floating bubble (blue/orange need-approval alert), inline Codex resume, and persistent done/follow-up tracking.",
+  "version": "3.0.0",
+  "description": "Unified Antigravity + Codex + WorkBuddy conversation triage inbox with native macOS floating bubble, need-approval alert, and optional Tailscale multi-machine federation.",
   "homepage": "https://github.com/zmotong/agent-task-inbox",
   "repository": "https://github.com/zmotong/agent-task-inbox",
   "logo": "assets/logo.svg",
